@@ -18,6 +18,7 @@
 #include "cxxprobe/sandbox.hpp"
 #include "sandbox/detail/cgroup_population.hpp"
 #include "sandbox/detail/child.hpp"
+#include "sandbox/detail/observe.hpp"
 
 using cxxprobe::sandbox::Limits;
 using cxxprobe::sandbox::Result;
@@ -91,6 +92,33 @@ TEST_F(SandboxTest, TrueExitsZero) {
 TEST_F(SandboxTest, FalseExitsOne) {
     Result res = run({"/bin/false"}, "", default_limits());
     EXPECT_EQ(res.exit_code, 1);
+}
+
+TEST_F(SandboxTest, UsesOnlyTheSandboxEnvironmentAndExplicitFiles) {
+    const auto environment = run({"/usr/bin/env"}, "", default_limits());
+    ASSERT_EQ(environment.exit_code, 0) << environment.stderr_data;
+    EXPECT_EQ(environment.stdout_data, "PATH=/usr/bin:/bin\nTMPDIR=/tmp\nLC_ALL=C\n");
+
+    const auto unmounted = run({"/bin/sh", "-c",
+                                "test ! -e \"$1\" && test \"$(pwd)\" = /tmp "
+                                "&& test \"$(id -u)\" != 0",
+                                "sandbox-test", kMemhog},
+                               "", default_limits());
+    EXPECT_EQ(unmounted.exit_code, 0) << unmounted.stderr_data;
+    const auto mounted =
+        run({"/bin/sh", "-c", "test -r \"$1\" && test ! -w \"$1\"", "sandbox-test", kMemhog}, "",
+            default_limits(), {.read_only = {kMemhog}});
+    EXPECT_EQ(mounted.exit_code, 0) << mounted.stderr_data;
+}
+
+TEST_F(SandboxTest, HasPrivateProcessAndNetworkNamespaces) {
+    for (const auto* ns : {"pid", "net"}) {
+        const auto path = std::filesystem::path{"/proc/self/ns"} / ns;
+        const auto outside = std::filesystem::read_symlink(path);
+        const auto inside = run({"/bin/readlink", path.string()}, "", default_limits());
+        ASSERT_EQ(inside.exit_code, 0) << inside.stderr_data;
+        EXPECT_NE(inside.stdout_data, outside.string() + "\n");
+    }
 }
 
 TEST_F(SandboxTest, ExitCodePassthrough) {
@@ -237,23 +265,25 @@ TEST_F(SandboxTest, WallTimeoutRespectedWithinTolerance) {
     EXPECT_LT(elapsed.count(), 1000);
 }
 
-// A killed orphan can remain a zombie until the host's reaper runs; kill(pid, 0)
-// would mistake that for a live descendant.
-static bool process_is_live(int pid) {
-    std::ifstream stat{std::format("/proc/{}/stat", pid)};
-    std::string line;
-    std::getline(stat, line);
-    const auto name_end = line.rfind(')');
-    return name_end != std::string::npos && name_end + 2 < line.size() &&
-           line[name_end + 2] != 'Z' && line[name_end + 2] != 'X';
-}
-
 static void expect_descendant_timeout(const std::string& command, const std::string& input = "") {
     using namespace std::chrono;
     Limits limits;
     limits.wall = milliseconds{100};
     const auto start = steady_clock::now();
-    Result result = run({"/bin/sh", "-c", command}, input, limits);
+    std::filesystem::path leaf;
+    const cxxprobe::sandbox::detail::Observer observer{
+        .before_exec =
+            [&](pid_t workload) {
+                std::ifstream membership{std::format("/proc/{}/cgroup", workload)};
+                std::string cgroup;
+                std::getline(membership, cgroup);
+                ASSERT_TRUE(cgroup.starts_with("0::/cxxprobe/"));
+                leaf = "/sys/fs/cgroup" + cgroup.substr(3);
+            },
+        .drain = {},
+    };
+    Result result = cxxprobe::sandbox::detail::run_observed({"/bin/sh", "-c", command}, input,
+                                                            limits, {}, observer);
     const auto elapsed = steady_clock::now() - start;
     EXPECT_TRUE(result.wall_timed_out);
     EXPECT_EQ(result.exit_code, -SIGKILL);
@@ -264,7 +294,8 @@ static void expect_descendant_timeout(const std::string& command, const std::str
     ASSERT_FALSE(result.stdout_data.empty());
     const int descendant = std::stoi(result.stdout_data);
     ASSERT_GT(descendant, 0);
-    EXPECT_FALSE(process_is_live(descendant)) << "descendant " << descendant << " survived";
+    ASSERT_FALSE(leaf.empty());
+    EXPECT_FALSE(std::filesystem::exists(leaf)) << "sandbox cgroup survived";
 }
 
 TEST_F(SandboxTest, DescendantHoldingOutputCannotBypassWallTimeout) {

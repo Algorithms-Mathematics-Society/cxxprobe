@@ -48,6 +48,7 @@ CompileResult compile(const cxxprobe::problem::ProblemConfig& config,
     req.extra_flags = config.validator.extra_flags;
     req.output_binary = make_temp_path("cxxprobe-validator");
     req.working_dir = config.problem_dir;
+    req.additional_inputs = {req.sources.front().parent_path()};
 
     cxxprobe::compile::Result res = cxxprobe::compile::compile(req);
 

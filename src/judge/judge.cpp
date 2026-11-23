@@ -124,7 +124,8 @@ BehaviorReport run_behavior_checker(const cxxprobe::problem::ProblemConfig& conf
     // behavior_gtest.cpp includes the submission via this macro rather than a
     // hardcoded "solution.cpp", so `--submission <other.cpp>` grades correctly
     // through the behavior checker too, not just the manual/symbolic checks.
-    extra_flags.push_back(std::format("-DCXXPROBE_SOLUTION_FILE=\"{}\"", submission_path.string()));
+    const auto candidate_entry = fs::canonical(submission_path);
+    extra_flags.push_back(std::format("-DCXXPROBE_SOLUTION_FILE=\"{}\"", candidate_entry.string()));
     extra_flags.emplace_back("-lgtest_main");
     extra_flags.emplace_back("-lgtest");
     extra_flags.emplace_back("-lpthread");
@@ -143,7 +144,7 @@ BehaviorReport run_behavior_checker(const cxxprobe::problem::ProblemConfig& conf
     req.sources = {checker_src};
     if (candidate.bundled) {
         for (const auto& unit : candidate.units) {
-            if (unit != fs::canonical(submission_path)) {
+            if (unit != candidate_entry) {
                 req.sources.push_back(unit);
             }
         }
@@ -154,9 +155,13 @@ BehaviorReport run_behavior_checker(const cxxprobe::problem::ProblemConfig& conf
     req.cxx = resolved.cxx;
     req.std_flag = resolved.std_flag;
     req.flags = resolved.flags;
-    req.extra_flags = extra_flags;
+    req.extra_flags = std::move(extra_flags);
     req.output_binary = binary_out;
     req.working_dir = config.problem_dir;
+    req.additional_inputs = candidate.files;
+    if (candidate.bundled) {
+        req.candidate_root = candidate.root;
+    }
 
     cxxprobe::compile::Result cres = cxxprobe::compile::compile(req);
     compile_report_out = to_compile_report(cres);
@@ -172,8 +177,10 @@ BehaviorReport run_behavior_checker(const cxxprobe::problem::ProblemConfig& conf
 
     cxxprobe::sandbox::Result rres;
     try {
-        rres = cxxprobe::sandbox::run(
-            {binary_out.string(), "--gtest_output=json:" + results_json.string()}, "", run_limits);
+        rres = cxxprobe::sandbox::run({binary_out.string(), std::string{"--gtest_output=json:"} +
+                                                                cxxprobe::sandbox::kOutputPath},
+                                      "", run_limits,
+                                      {.output = results_json, .keep_failed_output = true});
     } catch (const std::exception&) {
         report.status = Status::Error;
         fs::remove(binary_out);
@@ -247,6 +254,13 @@ cxxprobe::compile::Result compile_source(const cxxprobe::problem::ProblemConfig&
     }
     req.output_binary = output;
     req.working_dir = config.problem_dir;
+    req.additional_inputs = candidate.files;
+    if (candidate.bundled) {
+        req.candidate_root = candidate.root;
+    }
+    if (!with_shared) {
+        req.additional_inputs.push_back(source.parent_path());
+    }
     return cxxprobe::compile::compile(req);
 }
 

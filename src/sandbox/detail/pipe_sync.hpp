@@ -13,10 +13,12 @@ namespace cxxprobe::sandbox::detail {
 //           → parent sends ExecNow → child execs.
 // Either side sends Error on failure (carries an errno value in payload).
 enum class SyncMsg : uint8_t {
+    PeerClosed = 0,
     MapsWritten = 1,
     MapsAck = 2,
     ExecNow = 3,
-    ExecAck = 4,
+    OutputReady = 4,
+    WorkloadExited = 5,
     Error = 0xFF,
 };
 
@@ -33,10 +35,13 @@ public:
     SyncEnd& operator=(SyncEnd&&) = delete;
 
     // Send a message, optionally with a 4-byte errno payload for Error.
-    void send(SyncMsg msg, int err_payload = 0) const;
+    void send(SyncMsg msg, int err_payload = 0, int descriptor = -1) const;
 
-    // Block until a message arrives. Throws on unexpected message or I/O error.
-    [[nodiscard]] SyncMsg recv() const;
+    // Block until a message arrives. Throws on unexpected EOF or I/O error.
+    [[nodiscard]] SyncMsg recv(pid_t* sender = nullptr, int* payload = nullptr,
+                               int* descriptor = nullptr, bool allow_eof = false) const;
+    [[nodiscard]] int fd() const noexcept { return fd_; }
+    void receive_credentials() const;
 
 private:
     int fd_;

@@ -50,14 +50,14 @@ TEST(SyncChannel, RoundTripAllMessageTypes) {
         child.send(SyncMsg::MapsWritten);
         child.send(SyncMsg::MapsAck);
         child.send(SyncMsg::ExecNow);
-        child.send(SyncMsg::ExecAck);
+        child.send(SyncMsg::WorkloadExited);
     });
 
     SyncEnd parent = ch.parent_end();
     EXPECT_EQ(parent.recv(), SyncMsg::MapsWritten);
     EXPECT_EQ(parent.recv(), SyncMsg::MapsAck);
     EXPECT_EQ(parent.recv(), SyncMsg::ExecNow);
-    EXPECT_EQ(parent.recv(), SyncMsg::ExecAck);
+    EXPECT_EQ(parent.recv(), SyncMsg::WorkloadExited);
 
     EXPECT_TRUE(WIFEXITED(ws));
     EXPECT_EQ(WEXITSTATUS(ws), 0);

@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "cxxprobe/compile.hpp"
 #include "cxxprobe/judge.hpp"
 #include "cxxprobe/sandbox.hpp"
 
@@ -169,6 +170,22 @@ protected:
     static int counter_;
     fs::path base_dir_;
 };
+
+TEST_F(ProblemPipelineTest, CompileDiagnosticsUseTheSubmissionName) {
+    const auto source = base_dir_ / "workspace" / "submission.cpp";
+    const auto binary = base_dir_ / "program";
+    fs::create_directories(source.parent_path());
+    write_file(source, "int main() { unknown_name; }\n");
+    cxxprobe::compile::Request request;
+    request.sources = {source};
+    request.output_binary = binary;
+    const auto result = cxxprobe::compile::compile(request);
+    ASSERT_FALSE(result.ok);
+    EXPECT_NE(result.diagnostics.find("submission.cpp:1:"), std::string::npos)
+        << result.diagnostics;
+    EXPECT_EQ(result.diagnostics.find(base_dir_.string()), std::string::npos) << result.diagnostics;
+    EXPECT_FALSE(fs::exists(binary));
+}
 bool ProblemPipelineTest::sandbox_available_ = false;
 int ProblemPipelineTest::counter_ = 0;
 

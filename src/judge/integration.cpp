@@ -108,8 +108,9 @@ void run_suite(const fs::path& binary, const cxxprobe::project::ProjectConfig& p
     const auto results = temps.add("cxxprobe-integration-results", ".json");
     cxxprobe::sandbox::Result run;
     try {
-        run = cxxprobe::sandbox::run({binary.string(), "--gtest_output=json:" + results.string()},
-                                     "", defaults.limits);
+        run = cxxprobe::sandbox::run(
+            {binary.string(), std::string{"--gtest_output=json:"} + cxxprobe::sandbox::kOutputPath},
+            "", defaults.limits, {.output = results, .keep_failed_output = true});
     } catch (const std::exception& ex) {
         report.status = Status::Error;
         report.error = std::format("integration suite could not start: {}", ex.what());

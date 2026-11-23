@@ -1,97 +1,60 @@
 ---
 title: Sandbox Internals
-description: How cxxprobe isolates and limits an untrusted program, mechanism by mechanism.
----
-
-import { Steps, Callout } from 'nextra/components'
-
-# Sandbox Internals
-
-cxxprobe isolates each run with **Linux user namespaces**
-(`CLONE_NEWUSER | CLONE_NEWNS`) combined with **cgroup v2** for resource
-accounting and enforcement. This combination works without root or systemd,
-subject only to the kernel allowing unprivileged user namespaces and the
-process having a delegated cgroup subtree (see [Getting
-Started](/getting-started#one-time-cgroup-delegation)).
+description: How cxxprobe isolates compilation and execution with Linux namespaces and cgroup
+v2. It requires a kernel with user namespaces, seccomp, and writable
+`cgroup.kill` (Linux 5.14 or newer). An unprivileged launcher needs delegated
+cgroup access and permission to create the namespaces. See [Getting
+Started](/getting-started#one-time-cgroup-delegation).
 
 ## Lifecycle of a single run
 
 <Steps>
 
-### Create a cgroup leaf
+### Create and test the cgroup
 
-A fresh cgroup is created at `/sys/fs/cgroup/cxxprobe/<uuid>/` for this run
-only. One leaf per run keeps resource accounting (`memory.peak`, `cpu.stat`)
-and killing (`cgroup.kill`) scoped to exactly one process tree.
+A fresh cgroup at `/sys/fs/cgroup/cxxprobe/<uuid>/` scopes memory, CPU, and
+process accounting to one workload. The launcher checks that it can use
+`cgroup.kill` before starting a child.
 
-### Clone into a new namespace
+### Build the sandbox
 
-The child is created with `CLONE_NEWUSER | CLONE_NEWNS` — a new user namespace
-and mount namespace, not a new process (PID) namespace.
+A supervisor enters private user, mount, PID, network, IPC, and UTS namespaces,
+then joins the cgroup. The launcher maps its UID and GID to an unprivileged
+namespace identity. A temporary root contains read-only distribution tools and
+libraries, explicit build or checker inputs, and bounded scratch space. The
+compiler sees standard headers and no procfs. Programs that run after
+compilation use procfs scoped to the sandbox's PID namespace.
 
-### Map uid/gid
+### Start the workload
 
-The parent writes `uid_map` / `gid_map` for the child so that it sees itself
-as **uid 0 (root) inside its own namespace**, while remaining an unprivileged
-user on the host. This is what lets the sandbox work without host root.
+The supervisor drops capabilities, sets `no_new_privs`, and applies a seccomp
+filter that blocks socket creation and further namespace changes. The program
+gets standard I/O and a minimal environment. The parent verifies cgroup
+membership and attaches requested performance counters before releasing the
+program to execute.
 
-### Move the child into the cgroup
+### Reap the workload
 
-The child's PID is written to `cgroup.procs` in the leaf created in step 1,
-which is what makes `memory.max`, `cpu.max`, and `pids.max` actually apply to
-it — see [Resource Limits](/architecture/resource-limits) for what each
-controller enforces.
-
-### Set RLIMIT_CPU
-
-Still before `exec`, the child calls `setrlimit(RLIMIT_CPU, ...)` with the
-configured CPU limit (rounded up to whole seconds). This is a second,
-independent enforcement path alongside the cgroup controllers — see [CPU
-time enforcement](#cpu-time-enforcement) below for why both exist.
-
-### Signal the child to exec
-
-Parent and child hand off through a small synchronous pipe protocol
-(`SyncChannel`) so the parent can finish cgroup and namespace setup *before*
-the child calls `exec` — avoiding a race where the target program starts
-running before its limits are actually in place.
-
-### Wait without polling
-
-The parent waits on `epoll(pidfd, timerfd)` — a `pidfd` for child exit and a
-`timerfd` for the wall-clock deadline — so there's no busy-loop and no
-sleep-and-check overhead while the child runs.
-
-### On timeout: kill, belt and suspenders
-
-If the wall-clock timer fires first, cxxprobe writes to `cgroup.kill` (Linux
-5.14+, kills every process in the cgroup atomically) and follows up with
-`SIGKILL` directly to the child PID as a fallback for older kernels or edge
-cases where `cgroup.kill` doesn't apply cleanly.
-
-### Read back accounting, then tear down
-
-After the child exits (or is killed), cxxprobe reads `memory.peak` and
-`cpu.stat` from the cgroup for the final `Result`, then removes the cgroup
-directory. Cgroup cleanup is RAII — it happens even if an exception unwinds
-through the run.
+The namespace supervisor reaps exited children, including descendants whose
+original parent exits first. The launcher uses the workload's exit status and
+enforces the wall deadline until all descendants and I/O are finished. On
+timeout it kills the entire cgroup. It reads `memory.peak` and `cpu.stat` before
+removing the cgroup.
 
 </Steps>
 
 ## Process tree isolation
 
-The child remounts `/proc` inside its own mount namespace before `exec`, so
-the sandboxed program cannot enumerate or inspect the host's process tree
-through `/proc/<pid>` — it only sees processes inside its own namespace.
+Every workload has its own PID namespace and reaper. The network namespace has
+no connection to the host network. A compiler or test suite can write its
+designated output to a private tmpfs. The parent copies the regular output file
+after the workload has stopped. Compiler diagnostics report paths relative to
+the submitted source or bundle.
 
 <Callout type="warning">
-  This is **namespace + cgroup isolation**, not a full container runtime.
-  There's no seccomp filter, no network namespace, and no filesystem overlay —
-  the sandboxed program shares the host filesystem (read/write, subject to
-  normal file permissions) and network stack. Treat it as resource and
-  process-tree isolation for **trusted-but-buggy** or **resource-abusive**
-  code (contest submissions, student code), not as a security boundary against
-  a determined adversary with local filesystem access.
+  Workloads share the Linux kernel with the judge. Keep the kernel and
+  compiler toolchain patched. Sandbox setup fails closed when a required
+  isolation feature is unavailable.
 </Callout>
 
 ## CPU time enforcement
@@ -110,8 +73,7 @@ CPU time is enforced by **two independent mechanisms**, not one:
    remains the source of truth for the exact `TLE` verdict, since it isn't
    limited by `RLIMIT_CPU`'s whole-second granularity.
 
-Wall-clock, enforced via `timerfd`, is still necessary alongside both of
-these: `RLIMIT_CPU` only fires for CPU-bound work, so a process blocked in
+The wall-clock deadline is still necessary alongside both of these: `RLIMIT_CPU` only fires for CPU-bound work, so a process blocked in
 I/O, a `sleep()` call, or anything else not actively burning CPU would
 otherwise run forever. Wall-clock is what bounds *that* case — it's the
 backstop of last resort, not the primary mechanism for CPU-bound runaways
@@ -121,8 +83,7 @@ before the wall-clock deadline still gets a `TLE` verdict from the post-hoc
 
 ## Output capture
 
-Stdout and stderr are each read by a dedicated drain thread through a pipe,
-capped at 4 MiB. The sandbox keeps reading (and discarding) past the cap
+Stdout and stderr are read through nonblocking pipes, with 4 MiB captured per stream. The sandbox keeps reading (and discarding) past the cap
 rather than stopping, so a chatty program can't deadlock the sandbox by
 filling its pipe buffer and blocking on a write the sandbox has stopped
 servicing.

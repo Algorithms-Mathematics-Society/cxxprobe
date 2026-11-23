@@ -109,7 +109,8 @@ CheckerOutcome run_checker(const std::string& checker_bin, const std::string& in
                            const std::string& output_path, const std::string& answer_path,
                            const cxxprobe::sandbox::Limits& checker_limits) {
     std::vector<std::string> argv{checker_bin, input_path, output_path, answer_path};
-    cxxprobe::sandbox::Result res = cxxprobe::sandbox::run(argv, "", checker_limits);
+    cxxprobe::sandbox::Result res = cxxprobe::sandbox::run(
+        argv, "", checker_limits, {.read_only = {input_path, output_path, answer_path}});
     return CheckerOutcome{.ac = res.exit_code == 0, .diagnostics = res.stderr_data};
 }
 

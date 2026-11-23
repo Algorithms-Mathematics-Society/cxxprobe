@@ -9,14 +9,16 @@
 
 namespace cxxprobe::sandbox::detail {
 
-// At the exec gate the trusted child is the only possible member of this new
-// leaf. Verify the resulting membership, not merely a successful write attempt.
+// Verify the workload inherited membership from the namespace reaper.
 inline void require_cgroup_member(const std::filesystem::path& path, pid_t child) {
     std::ifstream procs{path / "cgroup.procs"};
     pid_t member = 0;
-    if (!(procs >> member) || member != child) {
-        throw std::runtime_error{"sandbox: child did not join its cgroup"};
+    while (procs >> member) {
+        if (member == child) {
+            return;
+        }
     }
+    throw std::runtime_error{"sandbox: child did not join its cgroup"};
 }
 
 // cgroup.events can remain populated after waitpid reaps the last process.

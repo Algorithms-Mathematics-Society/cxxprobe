@@ -3,11 +3,27 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cxxprobe::sandbox {
+
+inline constexpr const char* kOutputPath = "/out/result";
+
+struct Files {
+    // Inputs are exposed read-only at their absolute paths, alongside the
+    // system toolchain and the selected executable. Directories should contain
+    // only inputs the program may read.
+    std::vector<std::filesystem::path> read_only;
+    // The child writes to kOutputPath. The supervisor publishes that file to
+    // this destination after the workload stops.
+    std::filesystem::path output;
+    bool keep_failed_output{false};
+    bool toolchain{false};
+};
 
 struct Limits {
     std::size_t memory_bytes{256ULL * 1024 * 1024};
@@ -46,6 +62,7 @@ struct Result {
 
 // Requires child cgroup membership and writable cgroup.kill; missing support
 // throws before exec. A memory-only fallback cannot guarantee descendant cleanup.
-Result run(std::vector<std::string> argv, std::string stdin_data, Limits limits);
+Result run(std::vector<std::string> argv, std::string_view stdin_data, const Limits& limits,
+           const Files& files = {});
 
 }  // namespace cxxprobe::sandbox

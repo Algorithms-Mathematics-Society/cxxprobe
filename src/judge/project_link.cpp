@@ -34,6 +34,8 @@ struct Toolchain {
     std::vector<std::string> flags;
     std::vector<std::string> include_flags;  // -I..., already resolved
     fs::path working_dir;
+    std::vector<fs::path> additional_inputs;
+    fs::path candidate_root;
 };
 
 Toolchain part_toolchain(const cxxprobe::problem::ResolvedCompiler& resolved,
@@ -67,6 +69,8 @@ cxxprobe::compile::Result compile_object(const Toolchain& tool, const LinkOption
                            options.compile_flags.end());
     req.output_binary = output;
     req.working_dir = tool.working_dir;
+    req.additional_inputs = tool.additional_inputs;
+    req.candidate_root = tool.candidate_root;
     return cxxprobe::compile::compile(req);
 }
 
@@ -98,6 +102,10 @@ bool build_part(const cxxprobe::project::ProjectConfig& project, const Toolchain
     const auto candidate = candidate_files(*chosen.source);
     Toolchain candidate_tool = tool;
     prepend_candidate_includes(candidate_tool.include_flags, candidate, *chosen.source, public_dir);
+    candidate_tool.additional_inputs = candidate.files;
+    if (candidate.bundled) {
+        candidate_tool.candidate_root = candidate.root;
+    }
     std::vector<OwnedObject> built_objects;
     cxxprobe::compile::Result built;
     bool all_built = true;

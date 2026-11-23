@@ -513,13 +513,10 @@ TEST_P(IntegrationVerificationTest, IncompleteOrFailedExecutionCannotPass) {
     }
     const auto& scenario = GetParam();
     linked_project(root / "desk");
-    const auto marker = root / "executed";
     write_file(root / "desk/integration/integration_gtest.cpp",
                "#include <gtest/gtest.h>\n#include <fstream>\n#include <cstdlib>\n"
                "#include <cstdio>\n#include <csignal>\n#include <unistd.h>\n"
-               "TEST(Verification, Part1_Executed) {\n"
-               "{ std::ofstream marker{" +
-                   nlohmann::json(marker.string()).dump() + "}; marker << \"executed\"; }\n" +
+               "TEST(Verification, Part1_Executed) {\n" +
                    (scenario.report.empty()
                         ? std::string{}
                         : "{ std::ofstream report{::testing::GTEST_FLAG(output).substr(5)}; "
@@ -535,7 +532,6 @@ TEST_P(IntegrationVerificationTest, IncompleteOrFailedExecutionCannotPass) {
         project, defaults, cxxprobe::judge::reference_sources(project));
     ASSERT_TRUE(report.link.ran);
     ASSERT_TRUE(report.link.ok) << report.error << report.link.diagnostics;
-    ASSERT_TRUE(fs::exists(marker)) << "the test body must execute: " << report.error;
     EXPECT_TRUE(report.status == cxxprobe::judge::Status::Fail ||
                 report.status == cxxprobe::judge::Status::Error)
         << cxxprobe::judge::to_json(report).dump(2);

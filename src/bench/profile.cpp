@@ -2,11 +2,8 @@
 
 #include <fcntl.h>
 #include <linux/perf_event.h>
-#include <sched.h>
 #include <sys/mman.h>
-#include <sys/personality.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -19,8 +16,9 @@
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
-#include <thread>
 #include <unordered_map>
+
+#include "../sandbox/detail/observe.hpp"
 
 // This file talks to the kernel directly: perf_event ring buffers (unions,
 // raw pointers), fork/exec, and C varargs syscalls. The checks below are
@@ -36,36 +34,13 @@ constexpr std::uint64_t kSampleFrequency = 4999;  // Hz; odd, to avoid lockstep 
 constexpr std::size_t kDataPages = 256;           // 1 MiB ring buffer
 constexpr std::size_t kTopSymbols = 5;
 
-// stdout of argv, run directly (no shell). Empty on failure.
-std::string capture(const std::vector<std::string>& argv) {
-    std::array<int, 2> fds{};
-    if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
+std::string capture(std::vector<std::string> argv, const fs::path& input) {
+    try {
+        const auto result = cxxprobe::sandbox::run(std::move(argv), "", {}, {.read_only = {input}});
+        return result.exit_code == 0 ? result.stdout_data : std::string{};
+    } catch (const std::exception&) {
         return {};
     }
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        ::dup2(fds[1], STDOUT_FILENO);
-        const int devnull = ::open("/dev/null", O_WRONLY);
-        ::dup2(devnull, STDERR_FILENO);
-        std::vector<char*> raw;
-        raw.reserve(argv.size() + 1);
-        for (const auto& arg : argv) {
-            raw.push_back(const_cast<char*>(arg.c_str()));
-        }
-        raw.push_back(nullptr);
-        ::execvp(raw[0], raw.data());
-        ::_exit(127);
-    }
-    ::close(fds[1]);
-    std::string out;
-    std::array<char, 4096> buf{};
-    for (ssize_t got = 0; (got = ::read(fds[0], buf.data(), buf.size())) > 0;) {
-        out.append(buf.data(), static_cast<std::size_t>(got));
-    }
-    ::close(fds[0]);
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return out;
 }
 
 struct Symbol {
@@ -77,7 +52,8 @@ struct Symbol {
 // Function symbols of the linked binary, sorted by address.
 std::vector<Symbol> binary_symbols(const fs::path& binary) {
     std::vector<Symbol> symbols;
-    std::istringstream lines{capture({"nm", "-C", "--defined-only", "-S", "-n", binary.string()})};
+    std::istringstream lines{
+        capture({"nm", "-C", "--defined-only", "-S", "-n", binary.string()}, binary)};
     for (std::string line; std::getline(lines, line);) {
         std::istringstream fields{line};
         std::string address;
@@ -102,7 +78,8 @@ std::unordered_map<std::string, std::string> owners_by_symbol(
     const std::vector<cxxprobe::judge::detail::OwnedObject>& objects) {
     std::unordered_map<std::string, std::string> owners;
     for (const auto& unit : objects) {
-        std::istringstream lines{capture({"nm", "-C", "--defined-only", unit.object.string()})};
+        std::istringstream lines{
+            capture({"nm", "-C", "--defined-only", unit.object.string()}, unit.object)};
         for (std::string line; std::getline(lines, line);) {
             std::istringstream fields{line};
             std::string address;
@@ -230,43 +207,25 @@ std::optional<Sample> parse_sample(const std::vector<char>& record) {
     return sample;
 }
 
-struct Child {
-    pid_t pid{-1};
-    int go_write{-1};
-};
+struct Sampler {
+    int fd{-1};
+    void* ring{MAP_FAILED};
+    std::size_t length{0};
 
-// Forked and pinned, ASLR off so addresses match the -no-pie binary's own,
-// waiting for one byte before it execs so the sampler is attached first.
-Child spawn(const fs::path& binary, const fs::path& input, int cpu) {
-    std::array<int, 2> go{};
-    if (::pipe2(go.data(), O_CLOEXEC) != 0) {
-        throw std::runtime_error(std::format("profile: pipe2: {}", std::strerror(errno)));
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        throw std::runtime_error(std::format("profile: fork: {}", std::strerror(errno)));
-    }
-    if (pid == 0) {
-        ::personality(ADDR_NO_RANDOMIZE);
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu, &set);
-        ::sched_setaffinity(0, sizeof(set), &set);
-        const int in = ::open(input.c_str(), O_RDONLY);
-        const int out = ::open("/dev/null", O_WRONLY);
-        ::dup2(in, STDIN_FILENO);
-        ::dup2(out, STDOUT_FILENO);
-        ::dup2(out, STDERR_FILENO);
-        char byte = 0;
-        if (::read(go[0], &byte, 1) != 1) {
-            ::_exit(126);
+    Sampler() = default;
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+    Sampler(Sampler&&) = delete;
+    Sampler& operator=(Sampler&&) = delete;
+    ~Sampler() {
+        if (ring != MAP_FAILED) {
+            ::munmap(ring, length);
         }
-        ::execl(binary.c_str(), binary.c_str(), nullptr);
-        ::_exit(127);
+        if (fd >= 0) {
+            ::close(fd);
+        }
     }
-    ::close(go[0]);
-    return {.pid = pid, .go_write = go[1]};
-}
+};
 
 struct Collected {
     std::map<std::string, std::uint64_t> folded;
@@ -407,7 +366,8 @@ std::string flamegraph_svg(const std::vector<std::pair<std::string, std::uint64_
     return svg;
 }
 
-Profile record_profile(const fs::path& binary, const std::string& input, int cpu,
+Profile record_profile(const fs::path& binary, const std::string& input,
+                       cxxprobe::sandbox::Limits limits,
                        const std::vector<cxxprobe::judge::detail::OwnedObject>& objects,
                        const fs::path& out_dir) {
     Profile failed;
@@ -418,52 +378,46 @@ Profile record_profile(const fs::path& binary, const std::string& input, int cpu
     }
     const auto owners = owners_by_symbol(objects);
     fs::create_directories(out_dir);
-    const auto input_file = out_dir / ".profile-input";
-    std::ofstream{input_file, std::ios::binary} << input;
-
-    const auto child = spawn(binary, input_file, cpu);
-    const int fd = open_sampler(child.pid);
-    if (fd < 0) {
-        failed.error = std::format("perf_event_open: {}", std::strerror(errno));
-        ::kill(child.pid, SIGKILL);
-        ::waitpid(child.pid, nullptr, 0);
-        ::close(child.go_write);
-        fs::remove(input_file);
-        return failed;
-    }
-    const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-    const std::size_t length = (kDataPages + 1) * page;
-    void* ring = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ring == MAP_FAILED) {
-        failed.error = std::format("profile mmap: {}", std::strerror(errno));
-        ::kill(child.pid, SIGKILL);
-        ::waitpid(child.pid, nullptr, 0);
-        ::close(child.go_write);
-        ::close(fd);
-        fs::remove(input_file);
-        return failed;
-    }
-
-    char go = 1;
-    (void)::write(child.go_write, &go, 1);
-    ::close(child.go_write);
-
+    Sampler sampler;
+    std::optional<RingReader> reader;
     Collected collected;
-    RingReader reader{ring, page};
     auto on_sample = [&](const std::vector<char>& record) {
         if (auto sample = parse_sample(record)) {
             attribute(*sample, symbols, owners, collected);
         }
     };
-    int status = 0;
-    while (::waitpid(child.pid, &status, WNOHANG) == 0) {
-        reader.drain(on_sample);
-        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    const cxxprobe::sandbox::detail::Observer observer{
+        .before_exec =
+            [&](pid_t pid) {
+                sampler.fd = open_sampler(pid);
+                if (sampler.fd < 0) {
+                    throw std::runtime_error(
+                        std::format("perf_event_open: {}", std::strerror(errno)));
+                }
+                const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+                sampler.length = (kDataPages + 1) * page;
+                sampler.ring = ::mmap(nullptr, sampler.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                      sampler.fd, 0);
+                if (sampler.ring == MAP_FAILED) {
+                    throw std::runtime_error(std::format("profile mmap: {}", std::strerror(errno)));
+                }
+                reader.emplace(sampler.ring, page);
+            },
+        .drain = [&] { reader->drain(on_sample); },
+    };
+    try {
+        limits.count_instructions = false;
+        const auto result =
+            cxxprobe::sandbox::detail::run_observed({binary.string()}, input, limits, {}, observer);
+        if (result.exit_code != 0) {
+            failed.error = "profile workload did not finish successfully";
+            return failed;
+        }
+        reader->drain(on_sample);
+    } catch (const std::exception& error) {
+        failed.error = error.what();
+        return failed;
     }
-    reader.drain(on_sample);
-    ::munmap(ring, length);
-    ::close(fd);
-    fs::remove(input_file);
 
     auto profile = summarise(collected);
     std::vector<std::pair<std::string, std::uint64_t>> folded(collected.folded.begin(),
