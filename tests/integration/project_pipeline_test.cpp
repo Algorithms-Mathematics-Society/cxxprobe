@@ -381,6 +381,34 @@ TEST_F(ProjectPipelineTest, SymlinkedSharedSourceIsNeverPacked) {
     EXPECT_FALSE(fs::exists(root / "desk.zip"));
 }
 
+TEST_F(ProjectPipelineTest, PackWarnsWhenDeclaredBenchmarkFilesAreMissing) {
+    shared_project(root / "desk", "[order.cpp]");
+    write_file(root / "desk/project.yaml",
+               "version: 1\nname: Desk\nparts:\n  - {dir: parts/one, label: '1'}\n"
+               "shared: {sources: [order.cpp]}\nbenchmark: {}\n");
+    auto packed = cli({"package", "pack", "-o", "a.zip"});
+    EXPECT_EQ(packed.code, 0) << packed.text;
+    EXPECT_NE(packed.text.find("benchmark.entry 'benchmark/bench_main.cpp' is not a packable"),
+              std::string::npos)
+        << packed.text;
+    EXPECT_NE(packed.text.find("benchmark.input 'benchmark/input.txt' is absent"),
+              std::string::npos)
+        << packed.text;
+    write_file(root / "desk/benchmark/bench_main.cpp", "int main() {}\n");
+    packed = cli({"package", "pack", "-o", "b.zip"});
+    EXPECT_EQ(packed.text.find("benchmark.entry"), std::string::npos) << packed.text;
+    EXPECT_NE(packed.text.find("benchmark.input"), std::string::npos) << packed.text;
+    write_file(root / "desk/benchmark/input.txt", "1\n");
+    packed = cli({"package", "pack", "-o", "c.zip"});
+    EXPECT_EQ(packed.text.find("warning: project"), std::string::npos) << packed.text;
+}
+
+TEST_F(ProjectPipelineTest, PackIsSilentWithoutABenchmarkSection) {
+    shared_project(root / "desk", "[order.cpp]");
+    const auto packed = cli({"package", "pack", "-o", "a.zip"});
+    EXPECT_EQ(packed.text.find("benchmark"), std::string::npos) << packed.text;
+}
+
 // Two parts linked through one shared header: part 1 defines ingest(), part 2
 // defines book(), and the integration suite exercises both together.
 void write_part(const fs::path& dir, const std::string& name, const std::string& body) {

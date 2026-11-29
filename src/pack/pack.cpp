@@ -165,6 +165,23 @@ std::vector<std::string> project_files(const cxxprobe::project::ProjectConfig& p
     for (const auto& part : project.parts) {
         require((fs::path{part.dir} / "problem.yaml").generic_string(), "part manifest");
     }
+    // Warn only: a missing benchmark entry is "no benchmark" by the presence-based
+    // convention, but the worker's late "has no benchmark entry" is far from the author.
+    if (project.benchmark.declared) {
+        const auto resolved = [&](const std::string& name) {
+            return (fs::path{project.benchmark.dir} / name).generic_string();
+        };
+        if (const auto entry = resolved(project.benchmark.entry);
+            !std::ranges::binary_search(kept, entry)) {
+            std::cerr << "cxxprobe: warning: project '" << project.slug << "': benchmark.entry '"
+                      << entry << "' is not a packable regular file; benchmark jobs will fail\n";
+        }
+        if (const auto input = resolved(project.benchmark.input);
+            !std::ranges::binary_search(kept, input)) {
+            std::cerr << "cxxprobe: warning: project '" << project.slug << "': benchmark.input '"
+                      << input << "' is absent; a benchmark job must then supply its own input\n";
+        }
+    }
     return kept;
 }
 

@@ -258,6 +258,7 @@ void parse_integration(const YAML::Node& doc, ProjectConfig& cfg) {
 void parse_benchmark(const YAML::Node& doc, ProjectConfig& cfg) {
     if (const auto benchmark = doc["benchmark"]) {
         mapping(benchmark, "benchmark", {"dir", "entry", "input"});
+        cfg.benchmark.declared = true;
         if (benchmark["dir"]) {
             cfg.benchmark.dir = relative_path(benchmark["dir"], "benchmark.dir");
         }

@@ -31,6 +31,7 @@ struct BenchmarkConfig {
     std::string dir{"benchmark"};
     std::string entry{"bench_main.cpp"};  // relative to benchmark.dir
     std::string input{"input.txt"};       // relative to benchmark.dir; a job may supply its own
+    bool declared{false};                 // project.yaml has a `benchmark:` section
 };
 
 struct ProjectConfig {
