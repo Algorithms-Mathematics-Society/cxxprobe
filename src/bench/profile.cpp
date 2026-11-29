@@ -44,8 +44,11 @@ std::string capture(const std::vector<std::string>& argv) {
     }
     const pid_t pid = ::fork();
     if (pid == 0) {
-        ::dup2(fds[1], STDOUT_FILENO);
         const int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull < 0) {
+            ::_exit(127);
+        }
+        ::dup2(fds[1], STDOUT_FILENO);
         ::dup2(devnull, STDERR_FILENO);
         std::vector<char*> raw;
         raw.reserve(argv.size() + 1);
@@ -84,14 +87,16 @@ std::vector<Symbol> binary_symbols(const fs::path& binary) {
         std::string size;
         std::string type;
         if (!(fields >> address >> size >> type) || type.size() != 1 ||
-            std::string_view{"TtWw"}.find(type[0]) == std::string_view::npos) {
+            !std::string_view{"TtWw"}.contains(type[0])) {
             continue;
         }
         std::string name;
         std::getline(fields >> std::ws, name);
-        symbols.push_back({.address = std::stoull(address, nullptr, 16),
-                           .size = std::stoull(size, nullptr, 16),
-                           .name = std::move(name)});
+        symbols.push_back({
+            .address = std::stoull(address, nullptr, 16),
+            .size = std::stoull(size, nullptr, 16),
+            .name = std::move(name),
+        });
     }
     return symbols;
 }
@@ -108,7 +113,7 @@ std::unordered_map<std::string, std::string> owners_by_symbol(
             std::string address;
             std::string type;
             if (!(fields >> address >> type) || type.size() != 1 ||
-                std::string_view{"TtWw"}.find(type[0]) == std::string_view::npos) {
+                !std::string_view{"TtWw"}.contains(type[0])) {
                 continue;
             }
             std::string name;
@@ -254,6 +259,9 @@ Child spawn(const fs::path& binary, const fs::path& input, int cpu) {
         ::sched_setaffinity(0, sizeof(set), &set);
         const int in = ::open(input.c_str(), O_RDONLY);
         const int out = ::open("/dev/null", O_WRONLY);
+        if (in < 0 || out < 0) {
+            ::_exit(126);  // unopenable input or /dev/null: never dup2(-1)
+        }
         ::dup2(in, STDIN_FILENO);
         ::dup2(out, STDOUT_FILENO);
         ::dup2(out, STDERR_FILENO);

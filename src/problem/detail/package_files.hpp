@@ -72,9 +72,10 @@ inline std::string attachment_dir(const std::string& dir) {
 
 inline std::string attachment_dir(const ProblemConfig& config) {
     auto dir = attachment_dir(config.attachments.dir);
-    const std::vector<std::string> private_dirs = {config.solutions.dir, config.checker.dir,
-                                                   config.tests.dir, config.validator.dir,
-                                                   config.generators.dir};
+    const std::vector<std::string> private_dirs = {
+        config.solutions.dir, config.checker.dir,    config.tests.dir,
+        config.validator.dir, config.generators.dir,
+    };
     for (const auto& private_dir : private_dirs) {
         auto private_path = (config.problem_dir / private_dir).lexically_normal();
         auto path =

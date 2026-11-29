@@ -44,10 +44,12 @@ inline CandidateFiles candidate_files(const fs::path& entry) {
     const fs::path sidecar{entry.string() + ".cxxprobe.json"};
     if (!fs::exists(sidecar)) {
         const auto canonical_entry = fs::canonical(entry);
-        return {.root = canonical_entry.parent_path(),
-                .units = {canonical_entry},
-                .files = {canonical_entry},
-                .bundled = false};
+        return {
+            .root = canonical_entry.parent_path(),
+            .units = {canonical_entry},
+            .files = {canonical_entry},
+            .bundled = false,
+        };
     }
     std::ifstream stream{sidecar};
     if (!stream) {

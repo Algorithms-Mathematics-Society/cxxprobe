@@ -299,8 +299,10 @@ CheckerOutcome check_output(const std::string& checker_bin, const std::string& i
                             const cxxprobe::sandbox::Result& result, const std::string& answer_data,
                             const cxxprobe::sandbox::Limits& checker_limits) {
     if (checker_bin.empty()) {
-        return CheckerOutcome{.ac = token_equal(result.stdout_data, answer_data),
-                              .diagnostics = {}};
+        return CheckerOutcome{
+            .ac = token_equal(result.stdout_data, answer_data),
+            .diagnostics = {},
+        };
     }
     TempFile input_tmp{input_data};
     TempFile output_tmp{result.stdout_data};

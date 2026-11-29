@@ -154,7 +154,7 @@ BehaviorReport run_behavior_checker(const cxxprobe::problem::ProblemConfig& conf
     req.cxx = resolved.cxx;
     req.std_flag = resolved.std_flag;
     req.flags = resolved.flags;
-    req.extra_flags = extra_flags;
+    req.extra_flags = std::move(extra_flags);
     req.output_binary = binary_out;
     req.working_dir = config.problem_dir;
 
@@ -273,7 +273,7 @@ CheckerBuild build_io_checker(const cxxprobe::problem::ProblemConfig& config,
     build.report = to_compile_report(res);
     build.ok = res.ok;
     if (res.ok) {
-        build.binary = binary;
+        build.binary = std::move(binary);
     } else {
         fs::remove(binary);
     }

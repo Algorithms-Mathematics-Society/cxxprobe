@@ -38,11 +38,13 @@ struct Toolchain {
 
 Toolchain part_toolchain(const cxxprobe::problem::ResolvedCompiler& resolved,
                          const fs::path& problem_dir) {
-    Toolchain tool{.cxx = resolved.cxx,
-                   .std_flag = resolved.std_flag,
-                   .flags = resolved.flags,
-                   .include_flags = {},
-                   .working_dir = problem_dir};
+    Toolchain tool{
+        .cxx = resolved.cxx,
+        .std_flag = resolved.std_flag,
+        .flags = resolved.flags,
+        .include_flags = {},
+        .working_dir = problem_dir,
+    };
     for (const auto& dir : resolved.include_dirs) {
         tool.include_flags.push_back("-I" + (problem_dir / dir).string());
     }
@@ -161,11 +163,13 @@ bool build_common(const cxxprobe::project::ProjectConfig& project,
                   const cxxprobe::problem::ProjectDefaults& defaults, const fs::path& entry,
                   const LinkOptions& options, ProjectLink& out, TempFiles& temps) {
     const auto shared = cxxprobe::project::shared_inputs(project.project_dir);
-    Toolchain tool{.cxx = defaults.cxx,
-                   .std_flag = defaults.std_flag,
-                   .flags = defaults.flags,
-                   .include_flags = {},
-                   .working_dir = project.project_dir};
+    Toolchain tool{
+        .cxx = defaults.cxx,
+        .std_flag = defaults.std_flag,
+        .flags = defaults.flags,
+        .include_flags = {},
+        .working_dir = project.project_dir,
+    };
     if (shared.dir_exists) {
         tool.include_flags.push_back("-I" + shared.dir.string());
     }
@@ -233,8 +237,12 @@ ProjectLink link_project(const cxxprobe::project::ProjectConfig& project,
     link.std_flag = defaults.std_flag;
     link.flags = defaults.flags;
     if (options.gtest) {
-        link.extra_flags = {"-L" + embedded_gtest::resolve().lib_dir.string(), "-lgtest_main",
-                            "-lgtest", "-lpthread"};
+        link.extra_flags = {
+            "-L" + embedded_gtest::resolve().lib_dir.string(),
+            "-lgtest_main",
+            "-lgtest",
+            "-lpthread",
+        };
     }
     link.extra_flags.insert(link.extra_flags.end(), options.link_flags.begin(),
                             options.link_flags.end());
