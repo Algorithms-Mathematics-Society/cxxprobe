@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -119,6 +120,36 @@ TEST_F(SandboxTest, HasPrivateProcessAndNetworkNamespaces) {
         ASSERT_EQ(inside.exit_code, 0) << inside.stderr_data;
         EXPECT_NE(inside.stdout_data, outside.string() + "\n");
     }
+}
+
+TEST_F(SandboxTest, WorkloadIsNeverHostRoot) {
+    if (::getuid() != 0) {
+        GTEST_SKIP() << "only a root launcher maps to a different host uid";
+    }
+    // uid_map lines are "<inside> <host> <count>"; the host column is the id
+    // the kernel uses for this process outside the namespace.
+    const auto res =
+        run({"/bin/cat", "/proc/self/uid_map", "/proc/self/gid_map"}, "", default_limits());
+    ASSERT_EQ(res.exit_code, 0) << res.stderr_data;
+    EXPECT_EQ(res.stdout_data,
+              "     65534      65534          1\n     65534      65534          1\n");
+}
+
+TEST_F(SandboxTest, RootWorkloadReadsStagedPrivateInputs) {
+    if (::getuid() != 0) {
+        GTEST_SKIP() << "only a root launcher needs inputs shared with the mapped uid";
+    }
+    const auto dir = std::filesystem::temp_directory_path() / "cxxprobe-root-input-test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::ofstream{dir / "in"} << "x";
+    ::chmod(dir.c_str(), 0700);
+    ::chmod((dir / "in").c_str(), 0600);
+    const auto res =
+        run({"/bin/cat", (dir / "in").string()}, "", default_limits(), {.read_only = {dir}});
+    std::filesystem::remove_all(dir);
+    EXPECT_EQ(res.exit_code, 0) << res.stderr_data;
+    EXPECT_EQ(res.stdout_data, "x");
 }
 
 TEST_F(SandboxTest, ExitCodePassthrough) {

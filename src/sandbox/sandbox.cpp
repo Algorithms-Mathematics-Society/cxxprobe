@@ -50,6 +50,11 @@ public:
                 std::format("sandbox: cannot stage root: {}", std::strerror(errno))};
         }
         path = pattern;
+        // The workload's host identity must traverse this mount point.
+        if (::getuid() == 0 && ::chown(path.c_str(), detail::host_uid(), detail::host_gid()) != 0) {
+            throw std::runtime_error{
+                std::format("sandbox: cannot stage root: {}", std::strerror(errno))};
+        }
     }
 
     ~SandboxRoot() {
@@ -75,6 +80,39 @@ fs::path exec_path(std::string_view command) {
     }
     const auto system = fs::path{"/usr/bin"} / path;
     return fs::exists(system) ? system : fs::path{"/bin"} / path;
+}
+
+void add_other_access(const fs::path& path) {
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0 || S_ISLNK(info.st_mode)) {
+        return;
+    }
+    const mode_t other =
+        S_IROTH | (S_ISDIR(info.st_mode) || (info.st_mode & S_IXUSR) != 0 ? S_IXOTH : 0);
+    if ((info.st_mode & other) != other && ::chmod(path.c_str(), info.st_mode | other) != 0) {
+        throw std::runtime_error{std::format("sandbox: cannot share {}", path.string())};
+    }
+}
+
+// A root launcher runs the workload as an unprivileged host uid, so inputs it
+// staged (private temp workspaces) must be readable by "other". Only paths
+// under the temp directory are touched; installed paths are left alone.
+void share_inputs(const std::vector<detail::Mount>& mounts) {
+    const auto temp = fs::temp_directory_path();
+    for (const auto& mount : mounts) {
+        if (!beneath(mount.path, temp) || mount.path == temp) {
+            continue;
+        }
+        for (auto dir = mount.path.parent_path(); dir != temp; dir = dir.parent_path()) {
+            add_other_access(dir);
+        }
+        add_other_access(mount.path);
+        if (mount.directory) {
+            for (const auto& entry : fs::recursive_directory_iterator{mount.path}) {
+                add_other_access(entry.path());
+            }
+        }
+    }
 }
 
 std::vector<detail::Mount> mount_inputs(const fs::path& executable, const Files& files) {
@@ -444,6 +482,9 @@ Result detail::run_observed(std::vector<std::string> argv, std::string_view stdi
     check_affinity(limits.cpu_affinity);
     argv.front() = exec_path(argv.front()).string();
     auto mounts = mount_inputs(argv.front(), files);
+    if (::getuid() == 0) {
+        share_inputs(mounts);
+    }
     const SandboxRoot root;
 
     // ── pipes ────────────────────────────────────────────────────────────
