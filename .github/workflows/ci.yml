@@ -62,6 +62,18 @@ jobs:
       run: cmake --build build --parallel
     - name: Run tests
       run: ctest --test-dir build --output-on-failure --timeout 60
+    # The step above skips every sandbox test: an unprivileged runner cannot
+    # move a child into /sys/fs/cgroup/cxxprobe. Production judge and bench
+    # workers launch cxxprobe as root, so run the suite again the same way,
+    # with skipping turned into failure.
+    - name: Run tests with the sandbox required (root, as the workers run)
+      run: |
+        echo "+memory +cpu +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+        sudo mkdir -p /sys/fs/cgroup/cxxprobe
+        status=0
+        sudo env CXXPROBE_REQUIRE_SANDBOX=1 ctest --test-dir build --output-on-failure --timeout 60 || status=$?
+        sudo chown -R "$(id -u):$(id -g)" build
+        exit "$status"
     - name: Pre-commit checks
       run: pre-commit run --all-files
     - name: Cppcheck

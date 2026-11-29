@@ -70,6 +70,21 @@ sudo chown -R "$(whoami):$(whoami)" /sys/fs/cgroup/cxxprobe
   child cgroups root-owned.
 </Callout>
 
+Moving a process between cgroups also needs write access to their closest
+common ancestor. A shell started by your desktop session lives under
+`user.slice`, so sandbox setup fails with `Permission denied` until the
+launching shell sits inside the delegated subtree:
+
+```bash
+sudo mkdir -p /sys/fs/cgroup/cxxprobe/launcher
+sudo chown -R "$(whoami):$(whoami)" /sys/fs/cgroup/cxxprobe/launcher
+echo $$ | sudo tee /sys/fs/cgroup/cxxprobe/launcher/cgroup.procs
+```
+
+Profiling (`bench --profile`) samples a process inside the sandbox's user
+namespace, which an unprivileged launcher may not be allowed to do; that
+test needs root, as on the workers.
+
 This is **not persistent across reboots** — `/sys/fs/cgroup` is a virtual
 filesystem reset at boot. Re-run the three commands (or wire them into a
 systemd unit / tmpfiles.d rule) after restarting.
@@ -167,8 +182,10 @@ same command.
 <Tabs items={['CI (root)', 'Local dev (unprivileged)', 'WSL2']}>
   <Tabs.Tab>
     GitHub Actions runners (`ubuntu-24.04`) have root, so the CI workflow
-    enables controllers and creates `/sys/fs/cgroup/cxxprobe` directly — see
-    `.github/workflows/ci.yml`.
+    enables controllers, creates `/sys/fs/cgroup/cxxprobe`, and runs the suite
+    a second time as root with `CXXPROBE_REQUIRE_SANDBOX=1`, the way the judge
+    and bench workers launch cxxprobe. A sandbox that cannot start fails that
+    step instead of being skipped — see `.github/workflows/ci.yml`.
   </Tabs.Tab>
   <Tabs.Tab>
     Follow the [delegation steps](#one-time-cgroup-delegation) above once per
