@@ -66,15 +66,15 @@ jobs:
     # move a child into /sys/fs/cgroup/cxxprobe. Production judge and bench
     # workers launch cxxprobe as root, so run the suite again the same way,
     # with skipping turned into failure.
-    # A root launcher maps the workload to host uid 0 without capabilities, so
-    # it reaches files the way their owner/mode allow uid 0. The workers keep
-    # their files root-owned; the runner's checkout sits under a home directory
-    # private to `runner`, so let uid 0 traverse it to reach the test helpers.
+    # A root launcher runs the workload as host uid 65534 (#42), which reaches
+    # files only through their "other" bits. The runner's checkout sits under a
+    # home directory private to `runner`, so let 65534 traverse it to reach the
+    # test helpers.
     - name: Run tests with the sandbox required (root, as the workers run)
       run: |
         echo "+memory +cpu +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
         sudo mkdir -p /sys/fs/cgroup/cxxprobe
-        sudo setfacl -m u:root:x "$HOME" || sudo chmod o+x "$HOME"
+        sudo setfacl -m u:65534:x "$HOME" || sudo chmod o+x "$HOME"
         status=0
         sudo env CXXPROBE_REQUIRE_SANDBOX=1 ctest --test-dir build --output-on-failure --timeout 60 || status=$?
         sudo chown -R "$(id -u):$(id -g)" build

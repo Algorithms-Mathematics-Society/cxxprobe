@@ -231,6 +231,12 @@ void install_syscall_filter() {
         check(::sigemptyset(&child_exit.sa_mask));
         check(::sigaction(SIGCHLD, &child_exit, nullptr));
         join_cgroup(args);
+        // The maps translate ids but never change ours: under a root launcher we
+        // are still host 0, unmapped here (EOVERFLOW on file ops). Become ns
+        // 65534, host 65534 then; a no-op for an unprivileged launcher. The ns
+        // has no uid 0, so this keeps the namespace capabilities setup needs.
+        check(::setresgid(65534, 65534, 65534));
+        check(::setresuid(65534, 65534, 65534));
         if (args.cpu_limit_seconds > 0) {
             set_hard_limit(RLIMIT_CPU, static_cast<rlim_t>(args.cpu_limit_seconds));
         }
