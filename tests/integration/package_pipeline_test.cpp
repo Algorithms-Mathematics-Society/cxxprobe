@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../src/pack/detail/zip_archive.hpp"
+#include "asan_noise.hpp"
 #include "cxxprobe/problem.hpp"
 
 #ifndef CXXPROBE_CLI_PATH
@@ -54,7 +55,7 @@ CliResult run_cli(const std::vector<std::string>& args, const fs::path& cwd) {
     int status = ::pclose(pipe);
     CliResult result;
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    result.stdout_text = out.str();
+    result.stdout_text = cxxprobe::test::strip_asan_stack_warning(out.str());
     return result;
 }
 

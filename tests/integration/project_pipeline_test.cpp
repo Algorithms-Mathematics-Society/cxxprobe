@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../src/pack/detail/zip_archive.hpp"
+#include "asan_noise.hpp"
 #include "cxxprobe/integration.hpp"
 #include "cxxprobe/problem.hpp"
 #include "cxxprobe/project.hpp"
@@ -120,7 +121,8 @@ protected:
             output << buffer.data();
         }
         const int status = ::pclose(pipe);
-        return {.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1, .text = output.str()};
+        return {.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                .text = cxxprobe::test::strip_asan_stack_warning(output.str())};
     }
 };
 
