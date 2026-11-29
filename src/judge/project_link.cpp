@@ -116,8 +116,9 @@ bool build_part(const cxxprobe::project::ProjectConfig& project, const Toolchain
         return true;
     }
     part.compiled = false;
+    part.sandbox_error = built.sandbox_error;
     part.diagnostics = built.diagnostics;
-    if (!project.integration.fallback_dir) {
+    if (part.sandbox_error || !project.integration.fallback_dir) {
         return false;
     }
     const auto fallback = project.project_dir / project.integration.dir /
@@ -199,6 +200,22 @@ std::string linked_summary(const std::vector<IntegrationPart>& parts) {
                            part.origin, part.source.empty() ? "nothing linked" : part.source);
     }
     return out;
+}
+
+std::string build_failure_message(const std::vector<IntegrationPart>& parts,
+                                  const std::vector<std::string>& failed) {
+    std::string names;
+    for (const auto& label : failed) {
+        names += std::format("{}'{}'", names.empty() ? "" : ", ", label);
+    }
+    const auto sandboxed = std::ranges::find_if(parts, [&](const IntegrationPart& p) {
+        return p.sandbox_error && std::ranges::contains(failed, p.label);
+    });
+    if (sandboxed == parts.end()) {
+        return std::format("part(s) {} failed to compile", names);
+    }
+    return std::format("part(s) {} could not be built because the sandbox failed:\n{}", names,
+                       sandboxed->diagnostics);
 }
 
 ProjectLink link_project(const cxxprobe::project::ProjectConfig& project,

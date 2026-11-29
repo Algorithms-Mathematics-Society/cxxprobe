@@ -25,6 +25,7 @@ inline CompileStepReport to_compile_report(const cxxprobe::compile::Result& r) {
     rep.ok = r.ok;
     rep.exit_code = r.exit_code;
     rep.diagnostics = r.diagnostics;
+    rep.sandbox_error = r.sandbox_error;
     return rep;
 }
 
