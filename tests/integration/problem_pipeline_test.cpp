@@ -186,6 +186,23 @@ TEST_F(ProblemPipelineTest, CompileDiagnosticsUseTheSubmissionName) {
     EXPECT_EQ(result.diagnostics.find(base_dir_.string()), std::string::npos) << result.diagnostics;
     EXPECT_FALSE(fs::exists(binary));
 }
+
+// #40: an absolute include of a host file must not reach the compiler, so its
+// contents can never be echoed back in diagnostics.
+TEST_F(ProblemPipelineTest, AbsoluteHostIncludeDoesNotLeakTheFile) {
+    const auto secret = base_dir_ / "host-secret.txt";
+    write_file(secret, "CXXPROBE_HOST_SECRET_MARKER\n");
+    const auto source = base_dir_ / "workspace" / "submission.cpp";
+    fs::create_directories(source.parent_path());
+    write_file(source, "#include \"" + secret.string() + "\"\nint main() {}\n");
+    cxxprobe::compile::Request request;
+    request.sources = {source};
+    request.output_binary = base_dir_ / "program";
+    const auto result = cxxprobe::compile::compile(request);
+    ASSERT_FALSE(result.ok);
+    EXPECT_EQ(result.diagnostics.find("CXXPROBE_HOST_SECRET_MARKER"), std::string::npos)
+        << result.diagnostics;
+}
 bool ProblemPipelineTest::sandbox_available_ = false;
 int ProblemPipelineTest::counter_ = 0;
 
