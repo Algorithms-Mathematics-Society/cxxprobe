@@ -217,16 +217,16 @@ IntegrationReport run_integration(const cxxprobe::project::ProjectConfig& projec
     report.link = built.link;
     if (!built.failed.empty()) {
         report.status = Status::Error;
-        std::string names;
-        for (const auto& label : built.failed) {
-            names += std::format("{}'{}'", names.empty() ? "" : ", ", label);
-        }
-        report.error = std::format("part(s) {} failed to compile", names);
+        report.error = detail::build_failure_message(report.parts, built.failed);
         return report;
     }
     if (built.binary.empty()) {
         report.status = Status::Error;
-        report.error = "integration build failed; linked:\n" + detail::linked_summary(report.parts);
+        report.error =
+            std::string{built.link.sandbox_error
+                            ? "integration build could not run (sandbox error); linked:\n"
+                            : "integration build failed; linked:\n"} +
+            detail::linked_summary(report.parts);
         return report;
     }
     run_suite(built.binary, project, defaults, temps, report);

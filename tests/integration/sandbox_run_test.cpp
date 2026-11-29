@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "cxxprobe/compile.hpp"
 #include "cxxprobe/sandbox.hpp"
 #include "sandbox/detail/cgroup_population.hpp"
 #include "sandbox/detail/child.hpp"
@@ -54,7 +55,7 @@ protected:
             }
         } catch (const std::exception& ex) {
             sandbox_available_ = false;
-            skip_reason_ = ex.what();
+            skip_reason_ = cxxprobe::compile::describe_sandbox_error(ex.what());
         }
     }
 
@@ -63,8 +64,7 @@ protected:
             ASSERT_TRUE(sandbox_available_) << "required sandbox unavailable: " << skip_reason_;
         }
         if (!sandbox_available_) {
-            GTEST_SKIP() << "sandbox not available (" << skip_reason_
-                         << ") — needs user namespaces + writable cgroup";
+            GTEST_SKIP() << "sandbox not available: " << skip_reason_;
         }
     }
 

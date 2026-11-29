@@ -57,6 +57,11 @@ struct ProjectLink {
 // recorded on its IntegrationPart. Shared sources and the entry are compiled
 // with the project defaults, then everything is linked. `sources` must name
 // every declared label exactly once.
+// Why `failed` parts stopped the build: "failed to compile", or, when the
+// sandbox itself failed, that the build could not run and why.
+std::string build_failure_message(const std::vector<IntegrationPart>& parts,
+                                  const std::vector<std::string>& failed);
+
 ProjectLink link_project(const cxxprobe::project::ProjectConfig& project,
                          const cxxprobe::problem::ProjectDefaults& defaults,
                          const std::vector<PartSource>& sources, const std::filesystem::path& entry,

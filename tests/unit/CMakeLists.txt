@@ -16,6 +16,7 @@ add_executable(
   validator_test.cpp
   generator_test.cpp
   bench_test.cpp
+  sandbox_failure_test.cpp
   ${PROJECT_SOURCE_DIR}/cli/common/text_utils.cpp)
 
 target_link_libraries(cxxprobe-unit-tests PRIVATE cxxprobe GTest::gtest_main)

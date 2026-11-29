@@ -32,7 +32,8 @@ struct IntegrationPart {
     // compile and integration.fallback_dir held <label>.cpp in its place.
     std::string origin;
     bool compiled{true};
-    std::string diagnostics;  // the part's own compile output when it failed
+    bool sandbox_error{false};  // never built: the sandbox failed, diagnostics says why
+    std::string diagnostics;    // the part's own compile output when it failed
 };
 
 struct IntegrationCase {

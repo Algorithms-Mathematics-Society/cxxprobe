@@ -30,6 +30,27 @@ std::filesystem::path resolve(const Request& req, const std::filesystem::path& p
 
 }  // namespace
 
+std::string describe_sandbox_error(std::string_view what) {
+    std::string out = "sandbox error (the compiler never ran; this is not a compile failure): ";
+    out += what;
+    const auto has = [&](std::string_view s) { return what.find(s) != std::string_view::npos; };
+    if (has("peer reported error: Permission denied") || has("cgroup.procs")) {
+        out +=
+            "\nlikely cause: cgroup v2 refused to move the sandboxed process. The common ancestor "
+            "of the source and destination cgroups must be writable by you, so the launching shell "
+            "must itself be inside the delegated /sys/fs/cgroup/cxxprobe subtree. See "
+            "docs/content/getting-started.mdx (\"One-time cgroup delegation\").";
+    } else if (has("cgroup")) {
+        out +=
+            "\nlikely cause: the cgroup root is missing, not writable, or lacks the "
+            "memory/cpu/pids "
+            "controllers. See docs/content/getting-started.mdx (\"One-time cgroup delegation\").";
+    } else if (has("clone")) {
+        out += "\nlikely cause: user namespaces are unavailable or disabled on this host.";
+    }
+    return out;
+}
+
 Result compile(const Request& req, const cxxprobe::sandbox::Limits& compile_limits) {
     std::vector<std::string> argv;
     argv.push_back(req.cxx);
@@ -58,7 +79,8 @@ Result compile(const Request& req, const cxxprobe::sandbox::Limits& compile_limi
         result.ok = (sres.exit_code == 0);
     } catch (const std::exception& ex) {
         result.ok = false;
-        result.diagnostics = ex.what();
+        result.sandbox_error = true;
+        result.diagnostics = describe_sandbox_error(ex.what());
     }
     return result;
 }

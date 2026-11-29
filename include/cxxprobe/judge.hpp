@@ -59,6 +59,7 @@ struct CompileStepReport {
     bool ok{true};
     int exit_code{0};
     std::string diagnostics;
+    bool sandbox_error{false};  // not compiled because the sandbox failed; see diagnostics
 };
 
 // ── Custom cases ─────────────────────────────────────────────────────────

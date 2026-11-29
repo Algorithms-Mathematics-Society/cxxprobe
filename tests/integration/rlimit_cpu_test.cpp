@@ -4,6 +4,7 @@
 #include <csignal>
 #include <string>
 
+#include "cxxprobe/compile.hpp"
 #include "cxxprobe/sandbox.hpp"
 
 using cxxprobe::sandbox::Limits;
@@ -29,14 +30,13 @@ protected:
             }
         } catch (const std::exception& ex) {
             sandbox_available_ = false;
-            skip_reason_ = ex.what();
+            skip_reason_ = cxxprobe::compile::describe_sandbox_error(ex.what());
         }
     }
 
     void SetUp() override {
         if (!sandbox_available_) {
-            GTEST_SKIP() << "sandbox not available (" << skip_reason_
-                         << ") — needs user namespaces + writable cgroup";
+            GTEST_SKIP() << "sandbox not available: " << skip_reason_;
         }
     }
 

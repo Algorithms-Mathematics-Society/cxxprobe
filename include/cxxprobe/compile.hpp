@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cxxprobe/sandbox.hpp"
@@ -26,7 +27,14 @@ struct Result {
     std::chrono::milliseconds cpu_time{0};
     std::chrono::milliseconds wall_time{0};
     bool sandbox_timed_out{false};
+    // The sandbox could not start or run the compiler: nothing was compiled,
+    // and `diagnostics` names the cause instead of compiler output.
+    bool sandbox_error{false};
 };
+
+// Turns a sandbox exception message into a "could not RUN" diagnostic that
+// names the cause and, for a cgroup permission failure, the fix.
+std::string describe_sandbox_error(std::string_view what);
 
 // Generous defaults so a compile-time bomb (e.g. runaway template
 // metaprogramming) can't hang the grading host: 2 GiB memory, 60s CPU,
