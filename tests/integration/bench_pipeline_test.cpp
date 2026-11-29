@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "asan_noise.hpp"
 #include "bench/detail/sha256.hpp"
 #include "cxxprobe/sandbox.hpp"
 
@@ -113,7 +114,8 @@ protected:
             output << buffer.data();
         }
         const int status = ::pclose(pipe);
-        return {.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1, .text = output.str()};
+        return {.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                .text = cxxprobe::test::strip_asan_stack_warning(output.str())};
     }
 
     static nlohmann::json parsed(const Result& result) {
@@ -313,3 +315,16 @@ TEST_F(BenchPipelineTest, BenchmarkPathsAreValidatedLikeEveryOtherSection) {
 }
 
 }  // namespace
+
+TEST(AsanNoiseTest, DropsOnlyTheKnownStackWarning) {
+    const std::string noisy =
+        "==1==WARNING: ASan is ignoring requested __asan_handle_no_return: stack type: default\n"
+        "False positive error reports may follow\n"
+        "For details see https://github.com/google/sanitizers/issues/189\n"
+        "{\"ok\": true}\n";
+    EXPECT_EQ(cxxprobe::test::strip_asan_stack_warning(noisy), "{\"ok\": true}\n");
+    const std::string real = "==7==ERROR: AddressSanitizer: heap-use-after-free\nexpects x=1";
+    EXPECT_EQ(cxxprobe::test::strip_asan_stack_warning(real), real);
+    EXPECT_EQ(cxxprobe::test::strip_asan_stack_warning("For details see x\n"),
+              "For details see x\n");
+}

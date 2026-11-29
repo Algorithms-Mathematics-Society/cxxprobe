@@ -3,16 +3,21 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,6 +29,7 @@
 #include "detail/cgroup.hpp"
 #include "detail/cgroup_population.hpp"
 #include "detail/child.hpp"
+#include "detail/observe.hpp"
 #include "detail/perf_counter.hpp"
 #include "detail/pipe_io.hpp"
 #include "detail/pipe_sync.hpp"
@@ -32,6 +38,89 @@
 namespace cxxprobe::sandbox {
 
 namespace {
+
+namespace fs = std::filesystem;
+
+class SandboxRoot {
+public:
+    SandboxRoot() {
+        std::string pattern{"/tmp/cxxprobe-root-XXXXXX"};
+        if (::mkdtemp(pattern.data()) == nullptr) {
+            throw std::runtime_error{
+                std::format("sandbox: cannot stage root: {}", std::strerror(errno))};
+        }
+        path = pattern;
+    }
+
+    ~SandboxRoot() {
+        std::error_code ignored;
+        fs::remove(path, ignored);
+    }
+    SandboxRoot(const SandboxRoot&) = delete;
+    SandboxRoot& operator=(const SandboxRoot&) = delete;
+    SandboxRoot(SandboxRoot&&) = delete;
+    SandboxRoot& operator=(SandboxRoot&&) = delete;
+
+    fs::path path;
+};
+
+bool beneath(const fs::path& path, const fs::path& parent) {
+    return std::ranges::mismatch(parent, path).in1 == parent.end();
+}
+
+fs::path exec_path(std::string_view command) {
+    const fs::path path{command};
+    if (path.has_parent_path()) {
+        return fs::absolute(path).lexically_normal();
+    }
+    const auto system = fs::path{"/usr/bin"} / path;
+    return fs::exists(system) ? system : fs::path{"/bin"} / path;
+}
+
+std::vector<detail::Mount> mount_inputs(const fs::path& executable, const Files& files) {
+    std::vector<detail::Mount> mounts;
+    // Distribution executables, dynamic loader, compiler and standard headers.
+    for (const auto* path : {"/bin", "/lib", "/lib64", "/usr/bin", "/usr/lib", "/usr/lib64"}) {
+        if (fs::is_directory(path)) {
+            mounts.push_back({.path = path, .directory = true});
+        }
+    }
+    auto paths = files.read_only;
+    if (files.toolchain) {
+        for (const auto* path : {"/usr/include", "/usr/libexec"}) {
+            if (fs::is_directory(path)) {
+                paths.emplace_back(path);
+            }
+        }
+    }
+    if (fs::is_regular_file(executable)) {
+        paths.push_back(executable);
+    }
+    for (auto& path : paths) {
+        path = fs::absolute(path).lexically_normal();
+        if (path.filename().empty() && path.has_relative_path()) {
+            path = path.parent_path();
+        }
+    }
+    std::ranges::sort(paths);
+    for (const auto& path : paths) {
+        if (path == "/" || path == "/tmp" || path == "/usr" || beneath(path, "/proc") ||
+            beneath(path, "/sys") || beneath(path, "/dev") || beneath(path, "/out")) {
+            throw std::invalid_argument{"sandbox: invalid input mount"};
+        }
+        if (std::ranges::any_of(mounts, [&](const detail::Mount& mount) {
+                return path == mount.path || (mount.directory && beneath(path, mount.path));
+            })) {
+            continue;
+        }
+        const bool directory = fs::is_directory(path);
+        if (!directory && !fs::is_regular_file(path)) {
+            throw std::invalid_argument{"sandbox: input is not a regular file or directory"};
+        }
+        mounts.push_back({.path = path, .directory = directory});
+    }
+    return mounts;
+}
 
 // ── RAII fd ─────────────────────────────────────────────────────────────────
 
@@ -51,6 +140,52 @@ struct OwnedFd {
     OwnedFd(OwnedFd&& other) noexcept : raw{other.raw} { other.raw = -1; }
     OwnedFd& operator=(OwnedFd&&) = delete;
 };
+
+void publish_output(const OwnedFd& directory, const fs::path& output) {
+    // Open only the designated regular file after all workload processes exit.
+    constexpr int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    const OwnedFd input{::openat(directory.raw, "result", flags)};
+    if (input.raw < 0 && errno == ENOENT) {
+        return;
+    }
+    struct stat info {};
+    if (input.raw < 0 || ::fstat(input.raw, &info) != 0 || !S_ISREG(info.st_mode)) {
+        throw std::runtime_error{"sandbox: invalid output file"};
+    }
+
+    auto staged = (fs::absolute(output).parent_path() / ".cxxprobe-output-XXXXXX").string();
+    const OwnedFd staged_fd{::mkstemp(staged.data())};
+    if (staged_fd.raw < 0) {
+        throw std::runtime_error{"sandbox: cannot stage output"};
+    }
+    std::error_code error;
+    auto remaining = info.st_size;
+    while (remaining > 0) {
+        const auto copied =
+            ::sendfile(staged_fd.raw, input.raw, nullptr, static_cast<std::size_t>(remaining));
+        if (copied < 0 && errno == EINTR) {
+            continue;
+        }
+        if (copied <= 0) {
+            error = {copied == 0 ? EIO : errno, std::generic_category()};
+            break;
+        }
+        remaining -= copied;
+    }
+    // Copy bytes only. A sandbox file must never grant host privileges.
+    if (!error && (info.st_mode & S_IXUSR) != 0 && ::fchmod(staged_fd.raw, 0700) != 0) {
+        error = {errno, std::generic_category()};
+    }
+    if (!error) {
+        fs::rename(staged, output, error);
+    }
+    if (error) {
+        std::error_code ignored;
+        fs::remove(staged, ignored);
+        throw std::runtime_error{"sandbox: cannot publish output: " + error.message()};
+    }
+}
 
 struct PipePair {
     OwnedFd read_end;
@@ -155,6 +290,7 @@ struct ChildGuard {
     pid_t pid;
     const detail::CgroupLeaf& group;
     bool reaped{false};
+    int status{0};
 
     ChildGuard(pid_t child, const detail::CgroupLeaf& cgroup) noexcept
         : pid{child}, group{cgroup} {}
@@ -184,35 +320,72 @@ struct ChildGuard {
 
 struct WaitResult {
     bool timed_out{false};
+    bool status_channel_closed{false};
     int wstatus{0};
     Clock::time_point exited;
     std::string stdout_data;
     std::string stderr_data;
 };
 
-void reap_ready_child(ChildGuard& child, OwnedFd& pidfd, WaitResult& result) {
-    const pid_t waited = ::waitpid(child.pid, &result.wstatus, WNOHANG);
+void reap_ready_child(ChildGuard& child, OwnedFd& pidfd) {
+    const pid_t waited = ::waitpid(child.pid, &child.status, WNOHANG);
     if (waited < 0 && errno != EINTR) {
         throw std::runtime_error{"sandbox: waitpid failed"};
     }
     if (waited == child.pid) {
         child.reaped = true;
-        result.exited = Clock::now();
         pidfd.close();
     }
 }
 
-// The leader's pidfd is only one event in the workload lifecycle. Continue
-// pumping pipes and enforcing the original deadline after that pid is reaped.
+void read_exit_status(WaitResult& result, ChildGuard& child, OwnedFd& pidfd,
+                      const detail::SyncEnd& sync, short reaper_events, short status_events) {
+    if ((status_events & (POLLIN | POLLHUP)) != 0) {
+        const auto message = sync.recv(nullptr, &result.wstatus, nullptr, true);
+        if (message == detail::SyncMsg::WorkloadExited) {
+            result.exited = Clock::now();
+        } else if (message == detail::SyncMsg::PeerClosed) {
+            result.status_channel_closed = true;
+        } else {
+            throw std::runtime_error{"sandbox: expected workload exit status"};
+        }
+    }
+    if ((reaper_events & POLLIN) != 0) {
+        reap_ready_child(child, pidfd);
+    }
+    if (result.status_channel_closed && child.reaped && result.exited == Clock::time_point{}) {
+        if (!WIFSIGNALED(child.status)) {
+            throw std::runtime_error{"sandbox: missing workload exit status"};
+        }
+        // A cgroup OOM can kill the reaper before it reports the leader.
+        result.wstatus = child.status;
+        result.exited = Clock::now();
+    }
+}
+
+void wait_for_setup_message(const detail::SyncEnd& sync) {
+    pollfd wait{.fd = sync.fd(), .events = POLLIN, .revents = 0};
+    constexpr int setup_timeout_ms = 5000;
+    if (::poll(&wait, 1, setup_timeout_ms) <= 0) {
+        throw std::runtime_error{"sandbox: setup did not finish"};
+    }
+}
+
+// Keep pumping I/O and enforcing the deadline after the leader's exit status
+// arrives. The namespace reaper stays alive until descendants have exited.
 WaitResult wait_for_workload(ChildGuard& child, OwnedFd& pidfd, const detail::CgroupLeaf& group,
                              PipePair& input, PipePair& output, PipePair& errors,
-                             std::string_view data, Clock::time_point start,
-                             std::chrono::milliseconds wall) {
+                             const detail::SyncEnd& sync, std::string_view data,
+                             Clock::time_point start, std::chrono::milliseconds wall,
+                             const detail::Observer& observer) {
     const auto deadline = start + wall;
     auto cleanup_deadline = deadline + kCleanupBudget;
     WaitResult result;
     std::size_t sent = 0;
     while (true) {
+        if (observer.drain) {
+            observer.drain();
+        }
         const auto now = Clock::now();
         if (!result.timed_out && now >= deadline) {
             result.timed_out = true;
@@ -223,7 +396,8 @@ WaitResult wait_for_workload(ChildGuard& child, OwnedFd& pidfd, const detail::Cg
             }
             input.write_end.close();
         }
-        if (child.reaped && output.read_end.raw < 0 && errors.read_end.raw < 0 &&
+        if (child.reaped && (result.timed_out || result.exited != Clock::time_point{}) &&
+            output.read_end.raw < 0 && errors.read_end.raw < 0 &&
             !detail::has_live_processes(group.path())) {
             return result;
         }
@@ -233,19 +407,22 @@ WaitResult wait_for_workload(ChildGuard& child, OwnedFd& pidfd, const detail::Cg
         if (sent == data.size()) {
             input.write_end.close();
         }
-        std::array<pollfd, 4> fds{{
-            {.fd = pidfd.raw, .events = POLLIN, .revents = 0},
-            {.fd = output.read_end.raw, .events = POLLIN, .revents = 0},
-            {.fd = errors.read_end.raw, .events = POLLIN, .revents = 0},
-            {.fd = input.write_end.raw, .events = POLLOUT, .revents = 0},
-        }};
+        const bool await_status = !result.timed_out && !result.status_channel_closed &&
+                                  result.exited == Clock::time_point{};
+        std::array<pollfd, 5> fds{
+            {
+                {.fd = pidfd.raw, .events = POLLIN, .revents = 0},
+                {.fd = output.read_end.raw, .events = POLLIN, .revents = 0},
+                {.fd = errors.read_end.raw, .events = POLLIN, .revents = 0},
+                {.fd = input.write_end.raw, .events = POLLOUT, .revents = 0},
+                {.fd = await_status ? sync.fd() : -1, .events = POLLIN, .revents = 0},
+            },
+        };
         const int ready = ::poll(fds.data(), fds.size(), 1);
         if (ready < 0 && errno != EINTR) {
             throw std::runtime_error{"sandbox: workload poll failed"};
         }
-        if ((fds[0].revents & POLLIN) != 0) {
-            reap_ready_child(child, pidfd, result);
-        }
+        read_exit_status(result, child, pidfd, sync, fds[0].revents, fds[4].revents);
         read_output(output.read_end, fds[1].revents, result.stdout_data);
         read_output(errors.read_end, fds[2].revents, result.stderr_data);
         write_input(input.write_end, fds[3].revents, data, sent);
@@ -256,15 +433,18 @@ WaitResult wait_for_workload(ChildGuard& child, OwnedFd& pidfd, const detail::Cg
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
-Result run(                         // NOLINT(performance-unnecessary-value-param)
-    std::vector<std::string> argv,  // NOLINT(performance-unnecessary-value-param)
-    std::string stdin_data,         // NOLINT(performance-unnecessary-value-param)
-    Limits limits) {                // NOLINT(performance-unnecessary-value-param)
-
+Result detail::run_observed(std::vector<std::string> argv, std::string_view stdin_data,
+                            const Limits& limits, const Files& files, const Observer& observer) {
     if (limits.wall.count() <= 0) {
         throw std::invalid_argument{"sandbox requires a positive wall limit"};
     }
+    if (argv.empty() || argv.front().empty()) {
+        throw std::invalid_argument{"sandbox requires an executable"};
+    }
     check_affinity(limits.cpu_affinity);
+    argv.front() = exec_path(argv.front()).string();
+    auto mounts = mount_inputs(argv.front(), files);
+    const SandboxRoot root;
 
     // ── pipes ────────────────────────────────────────────────────────────
     auto stdin_pipe = make_pipe();
@@ -277,15 +457,18 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     // orphaning a cloned child that blocks forever on recv(ExecNow).
     // 100 % of one core per 100 ms period; total-time cap via wall timeout.
     constexpr std::size_t kCpuPeriodUs = 100'000;
-    detail::CgroupLeaf cgroup{limits.memory_bytes, kCpuPeriodUs, kCpuPeriodUs, limits.max_pids};
+    const unsigned process_limit =
+        limits.max_pids == 0 || limits.max_pids == std::numeric_limits<unsigned>::max()
+            ? limits.max_pids
+            : limits.max_pids + 1;  // The namespace reaper is part of the same cgroup.
+    detail::CgroupLeaf cgroup{limits.memory_bytes, kCpuPeriodUs, kCpuPeriodUs, process_limit};
     cgroup.kill_all();  // Require whole-workload kill support before creating a child.
 
     // ── sync channel + child args ─────────────────────────────────────────
-    // split() before clone(): both SyncEnds are pre-built. The child's SyncEnd
-    // goes into child_args; the parent's is held on the stack. SOCK_CLOEXEC
-    // closes the "wrong" inherited fd after exec() in the child.
+    // Both endpoints exist before clone, and each side closes the other's copy.
     detail::SyncChannel sync;
     auto [parent_sync_pre, child_sync] = sync.split();
+    parent_sync_pre.receive_credentials();
 
     detail::ChildArgs child_args{
         .argv = std::move(argv),
@@ -301,6 +484,11 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
                                  ? static_cast<unsigned long>((limits.cpu.count() + 999) / 1000)
                                  : 0UL,
         .cpu_affinity = limits.cpu_affinity,
+        .root = root.path,
+        .inputs = std::move(mounts),
+        .use_output = !files.output.empty(),
+        .mount_proc = !files.toolchain,
+        .parent_sync_fd = parent_sync_pre.fd(),
     };
 
     // ── clone ─────────────────────────────────────────────────────────────
@@ -311,8 +499,9 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     char* stack_top = child_stack.data() + kStackSize;
 
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
-    pid_t child_pid =
-        ::clone(clone_entry, stack_top, CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &child_args);
+    constexpr int flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC |
+                          CLONE_NEWUTS | SIGCHLD;
+    pid_t child_pid = ::clone(clone_entry, stack_top, flags, &child_args);
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     if (child_pid < 0) {
         throw std::runtime_error{std::format("clone: {}", std::strerror(errno))};
@@ -333,8 +522,23 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     detail::write_uid_map(child_pid);
     detail::write_gid_map(child_pid);
     parent_sync.send(detail::SyncMsg::MapsWritten);
-    (void)parent_sync.recv();  // MapsAck
-    detail::require_cgroup_member(cgroup.path(), child_pid);
+    wait_for_setup_message(parent_sync);
+    int output_directory = -1;
+    if (!files.output.empty() &&
+        (parent_sync.recv(nullptr, nullptr, &output_directory) != detail::SyncMsg::OutputReady ||
+         output_directory < 0)) {
+        throw std::runtime_error{"sandbox: output directory was not set up"};
+    }
+    const OwnedFd output_dir{output_directory};
+    if (output_dir.raw >= 0) {
+        wait_for_setup_message(parent_sync);
+    }
+    pid_t workload_pid = 0;
+    if (parent_sync.recv(&workload_pid) != detail::SyncMsg::MapsAck || workload_pid <= 0 ||
+        workload_pid == child_pid) {
+        throw std::runtime_error{"sandbox: invalid workload setup acknowledgement"};
+    }
+    detail::require_cgroup_member(cgroup.path(), workload_pid);
 
     // MapsAck confirms that child self-migration and requested affinity have
     // finished. Migration failure is a setup error before any target can exec.
@@ -344,9 +548,12 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     std::optional<detail::PerfCounter> instructions;
     std::optional<detail::PerfCounter> task_clock;
     if (limits.count_instructions) {
-        instructions.emplace(child_pid, PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS,
+        instructions.emplace(workload_pid, PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS,
                              limits.cpu_affinity);
-        task_clock.emplace(child_pid, PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK);
+        task_clock.emplace(workload_pid, PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK);
+    }
+    if (observer.before_exec) {
+        observer.before_exec(workload_pid);
     }
 
     OwnedFd pidfd = open_pidfd(child_pid);
@@ -356,8 +563,9 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     auto wall_start = Clock::now();
     parent_sync.send(detail::SyncMsg::ExecNow);
 
-    WaitResult wr = wait_for_workload(child_guard, pidfd, cgroup, stdin_pipe, stdout_pipe,
-                                      stderr_pipe, stdin_data, wall_start, limits.wall);
+    WaitResult wr =
+        wait_for_workload(child_guard, pidfd, cgroup, stdin_pipe, stdout_pipe, stderr_pipe,
+                          parent_sync, stdin_data, wall_start, limits.wall, observer);
     auto wall_end = Clock::now();
 
     // ── result ────────────────────────────────────────────────────────────
@@ -372,16 +580,15 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     if (wr.timed_out) {
         result.exit_code = -SIGKILL;
     }
-    if (!limits.cpu_affinity.empty() && result.exit_code == detail::kAffinityFailedExit &&
-        wr.stderr_data.starts_with("cxxprobe: cannot pin")) {
-        throw std::runtime_error{"sandbox: cannot pin the child to the requested CPUs"};
+    if (output_dir.raw >= 0 && (result.exit_code == 0 || files.keep_failed_output)) {
+        publish_output(output_dir, files.output);
     }
     result.peak_memory_bytes = stats.peak_memory_bytes;
     result.cpu_time = std::chrono::duration_cast<std::chrono::milliseconds>(stats.cpu_usage);
     result.wall_time = std::chrono::duration_cast<std::chrono::milliseconds>(wall_end - wall_start);
     result.wall_timed_out = wr.timed_out;
-    result.wall_time_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(wr.exited - wall_start);
+    result.wall_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (wr.exited == Clock::time_point{} ? wall_end : wr.exited) - wall_start);
     if (instructions) {
         result.instructions = instructions->read();
     }
@@ -391,6 +598,11 @@ Result run(                         // NOLINT(performance-unnecessary-value-para
     result.stdout_data = std::move(wr.stdout_data);
     result.stderr_data = std::move(wr.stderr_data);
     return result;
+}
+
+Result run(std::vector<std::string> argv, std::string_view stdin_data, const Limits& limits,
+           const Files& files) {
+    return detail::run_observed(std::move(argv), stdin_data, limits, files, {});
 }
 
 }  // namespace cxxprobe::sandbox

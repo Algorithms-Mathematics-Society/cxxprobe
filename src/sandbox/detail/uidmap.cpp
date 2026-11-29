@@ -40,7 +40,8 @@ void write_proc_file(const std::string& path, std::string_view content) {
 
 void write_uid_map(pid_t child_pid) {
     uid_t real_uid = ::getuid();
-    write_proc_file(std::format("/proc/{}/uid_map", child_pid), std::format("0 {} 1\n", real_uid));
+    write_proc_file(std::format("/proc/{}/uid_map", child_pid),
+                    std::format("65534 {} 1\n", real_uid));
 }
 
 void write_gid_map(pid_t child_pid) {
@@ -50,7 +51,8 @@ void write_gid_map(pid_t child_pid) {
     // is unprivileged (kernel 3.19+). Required even if we never call setgroups.
     write_proc_file(std::format("/proc/{}/setgroups", child_pid), "deny");
 
-    write_proc_file(std::format("/proc/{}/gid_map", child_pid), std::format("0 {} 1\n", real_gid));
+    write_proc_file(std::format("/proc/{}/gid_map", child_pid),
+                    std::format("65534 {} 1\n", real_gid));
 }
 
 }  // namespace cxxprobe::sandbox::detail

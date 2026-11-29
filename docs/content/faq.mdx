@@ -36,8 +36,8 @@ Yes — WSL2 mounts cgroup v2 by default with the `nsdelegate` option, and
 delegation works the same as native Linux. One internal test
 (`CgroupTest.AddPidCgroupProcsContainsPid`) self-skips under `nsdelegate`
 because direct `cgroup.procs` migration from outside the ancestor chain is
-blocked by the kernel — this is expected and doesn't affect actual sandboxed
-runs, which have an `RLIMIT_AS` fallback for exactly this case.
+blocked by the kernel. The launcher must have migration permission before
+it can start a workload.
 
 ### Does cxxprobe work on macOS or Windows (natively)?
 
@@ -47,14 +47,10 @@ Windows.
 
 ### Is the sandbox a real security boundary?
 
-It's resource and process-tree isolation — memory/CPU/wall-clock/PID limits
-are enforced by the kernel, and the sandboxed process can't see the host
-process tree. It is **not** a full container runtime: there's no seccomp
-filter, no network namespace, and no filesystem overlay, so it's appropriate
-for trusted-but-buggy or resource-abusive code (contest submissions, student
-code), not as a boundary against a determined adversary with local filesystem
-access. See [Sandbox Internals](/architecture/sandbox-internals#process-tree-isolation)
-for the full picture.
+Compilation and execution use private namespaces, a restricted filesystem,
+a minimal environment, and kernel-enforced resource limits. Workloads share
+the host kernel. See [Sandbox Internals](/architecture/sandbox-internals#process-tree-isolation)
+for the required kernel features and isolation mechanisms.
 
 ### Why did I get `TLE` when the program clearly finished fast?
 

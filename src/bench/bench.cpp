@@ -413,8 +413,8 @@ BenchReport run_benchmark(const cxxprobe::project::ProjectConfig& project,
     // After the timed batches, never during: profiling overhead cannot reach
     // a measurement, and only a trustworthy measurement is worth explaining.
     if (options.profile_dir && report.status == BenchStatus::Ok) {
-        report.profile = detail::record_profile(candidate.binary, input, report.placement.cpu,
-                                                candidate.objects, *options.profile_dir);
+        report.profile = detail::record_profile(candidate.binary, input, limits, candidate.objects,
+                                                *options.profile_dir);
     }
     return report;
 }

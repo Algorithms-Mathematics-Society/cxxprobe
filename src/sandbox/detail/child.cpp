@@ -1,18 +1,27 @@
 #include "child.hpp"
 
 #include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/mount.h>
+#include <linux/seccomp.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
 #include <cerrno>
-#include <cstdio>
-#include <cstdlib>
+#include <climits>
+#include <csignal>
+#include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "pipe_sync.hpp"
@@ -21,152 +30,259 @@ namespace cxxprobe::sandbox::detail {
 
 namespace {
 
-// Redirect a file descriptor to target_fd, closing target_fd first if needed.
-// Reports error via the sync channel and calls _exit() on failure.
-void redirect_fd(int src, int target_fd, SyncEnd& sync) noexcept {
-    if (src == target_fd) {
-        return;
+namespace fs = std::filesystem;
+
+// The sandbox setup talks directly to the Linux kernel.
+// NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,cppcoreguidelines-pro-type-reinterpret-cast)
+void check(int result) {
+    if (result < 0) {
+        throw std::system_error{errno, std::generic_category()};
     }
-    if (::dup2(src, target_fd) < 0) {
-        sync.send(SyncMsg::Error, errno);
-        ::_exit(1);
-    }
-    ::close(src);
 }
 
-// Build a null-terminated argv array for execvp.
-// Lifetime tied to the original vector<string>.
-std::vector<char*> make_argv(std::vector<std::string>& argv) {
-    std::vector<char*> ptrs;
-    ptrs.reserve(argv.size() + 1);
-    for (auto& arg : argv) {
-        ptrs.push_back(arg.data());
+void bind_mount(const fs::path& root, const fs::path& from, const fs::path& to, bool directory,
+                unsigned long attributes) {
+    const auto destination = root / to.relative_path();
+    if (directory) {
+        fs::create_directories(destination);
+    } else {
+        fs::create_directories(destination.parent_path());
+        const int fd = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        check(fd);
+        ::close(fd);
     }
-    ptrs.push_back(nullptr);
-    return ptrs;
+    check(::mount(from.c_str(), destination.c_str(), nullptr, MS_BIND, nullptr));
+    mount_attr attr{};
+    attr.attr_set = attributes;
+    check(static_cast<int>(
+        ::syscall(SYS_mount_setattr, AT_FDCWD, destination.c_str(), 0, &attr, sizeof(attr))));
 }
 
-// Remount /proc inside the new mount namespace so the child sees its own pid
-// namespace's /proc (needed post-exec for tools that read /proc/self/).
-// Failures are non-fatal — the exec will still work without it.
-void remount_proc() noexcept {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    ::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
+void prepare_root(const ChildArgs& args) {
+    check(::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr));
+    check(::mount("tmpfs", args.root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755"));
+    fs::create_directory(args.root / "tmp");
+    fs::create_directory(args.root / ".oldroot");
+    check(::mount("tmpfs", (args.root / "tmp").c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                  "mode=1777,size=128m"));
+    if (args.mount_proc) {
+        const auto proc = args.root / "proc";
+        fs::create_directory(proc);
+        check(::mount("proc", proc.c_str(), "proc", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                      "hidepid=4,subset=pid"));
+    }
+    for (const auto* device : {"/dev/null", "/dev/zero", "/dev/urandom"}) {
+        bind_mount(args.root, device, device, false, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC);
+    }
+    for (const auto& input : args.inputs) {
+        bind_mount(args.root, input.path, input.path, input.directory,
+                   MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
+    }
+    if (args.use_output) {
+        const auto output = args.root / "out";
+        fs::create_directory(output);
+        check(::mount("tmpfs", output.c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                      "mode=0700,size=64m,nr_inodes=4096"));
+    }
+
+    check(::chdir(args.root.c_str()));
+    check(static_cast<int>(::syscall(SYS_pivot_root, ".", ".oldroot")));
+    check(::chdir("/"));
+    check(::umount2("/.oldroot", MNT_DETACH));
+    check(::rmdir("/.oldroot"));
+    check(::mount(nullptr, "/", nullptr, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, nullptr));
+    check(::chdir("/tmp"));
 }
 
-// Migration must satisfy delegation boundaries and permissions, including
-// access to the source/destination common ancestor. Report both open and write
-// failures instead of silently losing whole-workload cleanup.
 void join_cgroup(const ChildArgs& args) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
     const int fd = ::open(args.cgroup_procs_path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        args.sync.send(SyncMsg::Error, errno);
-        ::_exit(1);
-    }
-    std::array<char, 32> buf{};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    const int len = ::snprintf(buf.data(), buf.size(), "%d", static_cast<int>(::getpid()));
-    const ssize_t written = ::write(fd, buf.data(), static_cast<std::size_t>(len));
+    check(fd);
+    // Zero refers to this task even before the new PID namespace has /proc.
+    const ssize_t written = ::write(fd, "0", 1);
     const int error = written < 0 ? errno : EIO;
     ::close(fd);
-    if (written != len) {
-        args.sync.send(SyncMsg::Error, error);
-        ::_exit(1);
+    if (written != 1) {
+        throw std::system_error{error, std::generic_category()};
     }
 }
+
+void redirect_fd(int source, int target) {
+    if (source == target) {
+        check(::fcntl(target, F_SETFD, 0));
+    } else {
+        check(::dup2(source, target));
+    }
+}
+
+void set_hard_limit(decltype(RLIMIT_CPU) resource, rlim_t maximum) {
+    const struct rlimit limit {
+        .rlim_cur = maximum, .rlim_max = maximum,
+    };
+    check(::setrlimit(resource, &limit));
+}
+
+void drop_privileges() {
+    check(::prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L));
+    check(::prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L));
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+    std::array<__user_cap_data_struct, 2> caps{};
+    check(static_cast<int>(::syscall(SYS_capset, &header, caps.data())));
+}
+
+void install_syscall_filter() {
+#ifdef __x86_64__
+    constexpr unsigned native_arch = AUDIT_ARCH_X86_64;
+#elifdef __aarch64__
+    constexpr unsigned native_arch = AUDIT_ARCH_AARCH64;
+#else
+#error Unsupported sandbox seccomp architecture
+#endif
+    constexpr unsigned denied = SECCOMP_RET_ERRNO | EPERM;
+    constexpr unsigned namespace_flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET |
+                                         CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP;
+    // Permit ordinary process/thread creation, and signal ENOSYS so glibc
+    // uses clone instead of clone3's pointer argument for which BPF can't check flags.
+    auto rules = std::to_array<sock_filter>({
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, native_arch, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, denied),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setns, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, denied),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, denied),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, denied),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args)),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, namespace_flags, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, denied),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    });
+    sock_fprog filter{.len = static_cast<unsigned short>(rules.size()), .filter = rules.data()};
+    check(::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter));
+}
+
+[[noreturn]] void exec_workload(ChildArgs& args) {
+    args.sync.send(SyncMsg::MapsAck);
+    if (args.sync.recv() != SyncMsg::ExecNow) {
+        ::_exit(1);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.argv.size() + 1);
+    for (auto& arg : args.argv) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    std::array<char, sizeof("PATH=/usr/bin:/bin")> path{"PATH=/usr/bin:/bin"};
+    std::array<char, sizeof("TMPDIR=/tmp")> temp{"TMPDIR=/tmp"};
+    std::array<char, sizeof("LC_ALL=C")> locale{"LC_ALL=C"};
+    std::array<char*, 4> environment{path.data(), temp.data(), locale.data(), nullptr};
+    ::execve(argv.front(), argv.data(), environment.data());
+    const char* error = std::strerror(errno);
+    (void)::write(STDERR_FILENO, error, std::strlen(error));
+    ::_exit(127);
+}
+
+[[noreturn]] void supervise(ChildArgs& args) {
+    const pid_t leader = ::fork();
+    check(leader);
+    if (leader == 0) {
+        exec_workload(args);
+    }
+    ::close(STDIN_FILENO);
+    ::close(STDOUT_FILENO);
+    ::close(STDERR_FILENO);
+    int status = 0;
+    for (;;) {
+        const pid_t ended = ::waitpid(-1, &status, 0);
+        if (ended == leader) {
+            args.sync.send(SyncMsg::WorkloadExited, status);
+        } else if (ended < 0 && errno != EINTR) {
+            if (errno == ECHILD) {
+                ::_exit(0);
+            }
+            check(ended);
+        }
+    }
+}
+// NOLINTEND(cppcoreguidelines-pro-type-vararg,cppcoreguidelines-pro-type-reinterpret-cast)
 
 }  // namespace
 
 [[noreturn]] void child_main(ChildArgs args) {
-    // ── 1. Wait for parent to write uid/gid maps ─────────────────────────
-    SyncMsg msg = args.sync.recv();
-    if (msg != SyncMsg::MapsWritten) {
-        ::_exit(1);
-    }
-    // A memory-only fallback cannot contain descendants. Membership must be
-    // established before acknowledging setup or allowing the target to exec.
-    join_cgroup(args);
-
-    // ── 1d. RLIMIT_CPU enforcement ────────────────────────────────────────
-    // rlim_cur == rlim_max: the kernel delivers an uncatchable SIGKILL as
-    // soon as the limit is crossed (soft==hard skips the catchable SIGXCPU
-    // grace period) — same belt-and-suspenders philosophy as wall-clock's
-    // cgroup.kill + explicit SIGKILL. This is a fast kernel-level backstop;
-    // whole-second granularity means it's not a precision guarantee (the
-    // post-hoc cpu.stat comparison remains the source of truth for exact
-    // TLE classification), but it stops a CPU-bound runaway well before the
-    // (typically much larger) wall-clock limit would.
-    if (args.cpu_limit_seconds > 0) {
-        struct rlimit rl {};
-        rl.rlim_cur = static_cast<rlim_t>(args.cpu_limit_seconds);
-        rl.rlim_max = static_cast<rlim_t>(args.cpu_limit_seconds);
-        ::setrlimit(RLIMIT_CPU, &rl);
-    }
-
-    // ── 1e. CPU affinity ──────────────────────────────────────────────────
-    // Here, after joining the leaf cgroup, rather than from the parent: the
-    // cgroup we started in may have a cpuset that excludes the requested CPU
-    // (a benchmark host confines its system slices to housekeeping cores),
-    // while the cxxprobe leaf does not. Failing to pin is a setup failure the
-    // caller must hear about, never a silently unpinned measurement.
-    if (!args.cpu_affinity.empty()) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        for (int cpu : args.cpu_affinity) {
-            CPU_SET(cpu, &set);
+    try {
+        if (args.parent_sync_fd >= 0) {
+            ::close(args.parent_sync_fd);
         }
-        if (::sched_setaffinity(0, sizeof(set), &set) != 0) {
-            constexpr std::string_view kMessage = "cxxprobe: cannot pin to the requested CPU\n";
-            (void)::write(args.fds.stderr_write, kMessage.data(), kMessage.size());
-            args.sync.send(SyncMsg::MapsAck);
-            (void)args.sync.recv();  // Keep the exec gate alive until the parent releases it.
-            ::_exit(kAffinityFailedExit);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        check(::prctl(PR_SET_PDEATHSIG, SIGKILL));
+        if (args.sync.recv() != SyncMsg::MapsWritten) {
+            ::_exit(1);
+        }
+        struct sigaction child_exit {};
+        child_exit.sa_handler = SIG_DFL;
+        check(::sigemptyset(&child_exit.sa_mask));
+        check(::sigaction(SIGCHLD, &child_exit, nullptr));
+        join_cgroup(args);
+        if (args.cpu_limit_seconds > 0) {
+            set_hard_limit(RLIMIT_CPU, static_cast<rlim_t>(args.cpu_limit_seconds));
+        }
+        set_hard_limit(RLIMIT_CORE, 0);
+        constexpr rlim_t max_file_size = 64ULL * 1024 * 1024;
+        set_hard_limit(RLIMIT_FSIZE, max_file_size);
+
+        if (!args.cpu_affinity.empty()) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int cpu : args.cpu_affinity) {
+                CPU_SET(cpu, &set);
+            }
+            check(::sched_setaffinity(0, sizeof(set), &set));
+        }
+        check(::sethostname("cxxprobe", sizeof("cxxprobe") - 1));
+        prepare_root(args);
+        if (args.use_output) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+            const int output = ::open("/out", O_PATH | O_DIRECTORY | O_CLOEXEC);
+            check(output);
+            args.sync.send(SyncMsg::OutputReady, 0, output);
+            ::close(output);
+        }
+        redirect_fd(args.fds.stdin_read, STDIN_FILENO);
+        redirect_fd(args.fds.stdout_write, STDOUT_FILENO);
+        redirect_fd(args.fds.stderr_write, STDERR_FILENO);
+
+        const auto sync_fd = static_cast<unsigned>(args.sync.fd());
+        // Retain only standard I/O and the CLOEXEC control channel.
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
+        if (sync_fd > 3U) {
+            check(static_cast<int>(::syscall(SYS_close_range, 3U, sync_fd - 1, 0U)));
+        }
+        check(static_cast<int>(::syscall(SYS_close_range, sync_fd + 1, UINT_MAX, 0U)));
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+
+        drop_privileges();
+        install_syscall_filter();
+        supervise(args);
+    } catch (const std::system_error& error) {
+        try {
+            args.sync.send(SyncMsg::Error, error.code().value());
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            args.sync.send(SyncMsg::Error, EIO);
+        } catch (...) {
         }
     }
-
-    // Ack only after cgroup membership and affinity are established: the
-    // parent attaches perf counters next, before releasing the exec gate.
-    args.sync.send(SyncMsg::MapsAck);
-
-    // ── 2. Wait for parent to signal exec ─────────────────────────────────
-    msg = args.sync.recv();
-    if (msg != SyncMsg::ExecNow) {
-        ::_exit(1);
-    }
-
-    // ── 3. Set up mount namespace ─────────────────────────────────────────
-    // Make mounts private so our /proc remount doesn't leak to the host.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) {
-        args.sync.send(SyncMsg::Error, errno);
-        ::_exit(1);
-    }
-    remount_proc();
-
-    // ── 4. Wire up stdin/stdout/stderr ────────────────────────────────────
-    redirect_fd(args.fds.stdin_read, STDIN_FILENO, args.sync);
-    redirect_fd(args.fds.stdout_write, STDOUT_FILENO, args.sync);
-    redirect_fd(args.fds.stderr_write, STDERR_FILENO, args.sync);
-
-    // Close all fds above stderr. We opened everything with O_CLOEXEC so
-    // they'll die on exec, but the sync fd is not O_CLOEXEC in the child
-    // (it was inherited from before clone). Close it explicitly.
-    // The sync SyncEnd destructor will close its fd when args goes out of
-    // scope — but we're about to exec so we need it gone now.
-    // Move-destroy the sync channel fd before exec.
-    { SyncEnd dying{std::move(args.sync)}; }  // closes the fd
-
-    // ── 5. Exec the target ────────────────────────────────────────────────
-    auto raw_argv = make_argv(args.argv);
-    ::execvp(raw_argv[0], raw_argv.data());
-
-    // execvp returned → failure. We can't use the sync channel any more
-    // (fd is closed). Write errno to stderr as a last resort, then exit.
-    const char* err_str = std::strerror(errno);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    ::write(STDERR_FILENO, err_str, std::strlen(err_str));
-    ::_exit(127);
+    ::_exit(1);
 }
 
 }  // namespace cxxprobe::sandbox::detail

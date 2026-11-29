@@ -17,6 +17,10 @@ struct Request {
     std::vector<std::string> extra_flags;
     std::filesystem::path output_binary;
     std::filesystem::path working_dir;
+    std::vector<std::filesystem::path> additional_inputs;
+    // A bundle exposes its manifest files individually, even when its
+    // directories appear on the include search path.
+    std::filesystem::path candidate_root;
 };
 
 struct Result {

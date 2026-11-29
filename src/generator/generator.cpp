@@ -82,6 +82,7 @@ bool compile_generators(const cxxprobe::problem::ProblemConfig& config,
         req.flags = resolved.flags;
         req.output_binary = make_temp_path("cxxprobe-generator");
         req.working_dir = config.problem_dir;
+        req.additional_inputs = {source.parent_path()};
 
         cxxprobe::compile::Result res = cxxprobe::compile::compile(req);
         if (!res.ok) {

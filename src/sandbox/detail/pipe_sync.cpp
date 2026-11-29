@@ -51,33 +51,92 @@ int decode_payload(const std::array<uint8_t, kWireSize>& buf) {
 
 }  // namespace
 
-void SyncEnd::send(SyncMsg msg, int err_payload) const {
+void SyncEnd::send(SyncMsg msg, int err_payload, int descriptor) const {
     auto buf = encode(msg, err_payload);
-    ssize_t n = ::write(fd_, buf.data(), buf.size());
+    iovec vec{.iov_base = buf.data(), .iov_len = buf.size()};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr message{};
+    message.msg_iov = &vec;
+    message.msg_iovlen = 1;
+    if (descriptor >= 0) {
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        auto* header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
+    }
+    ssize_t n = ::sendmsg(fd_, &message, MSG_NOSIGNAL);
     if (n < 0) {
         throw std::runtime_error{std::format("SyncEnd::send write: {}", std::strerror(errno))};
     }
 }
 
-SyncMsg SyncEnd::recv() const {
+void SyncEnd::receive_credentials() const {
+    constexpr int enabled = 1;
+    if (::setsockopt(fd_, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0) {
+        throw std::runtime_error{"sandbox: cannot enable workload credentials"};
+    }
+}
+
+SyncMsg SyncEnd::recv(pid_t* sender, int* payload, int* descriptor, bool allow_eof) const {
     std::array<uint8_t, kWireSize> buf{};
-    ssize_t n = ::read(fd_, buf.data(), buf.size());
+    iovec vec{.iov_base = buf.data(), .iov_len = buf.size()};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int))>
+        control{};
+    msghdr msg{};
+    msg.msg_iov = &vec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    ssize_t n = ::recvmsg(fd_, &msg, MSG_CMSG_CLOEXEC);
     if (n < 0) {
         throw std::runtime_error{std::format("SyncEnd::recv read: {}", std::strerror(errno))};
     }
     if (n == 0) {
+        if (allow_eof) {
+            return SyncMsg::PeerClosed;
+        }
         throw std::runtime_error{"SyncEnd::recv: peer closed connection unexpectedly"};
     }
     if (static_cast<std::size_t>(n) != buf.size()) {
         throw std::runtime_error{std::format("SyncEnd::recv: short read ({}/{})", n, buf.size())};
     }
 
-    auto msg = static_cast<SyncMsg>(buf[0]);
-    if (msg == SyncMsg::Error) {
+    pid_t peer = 0;
+    int received_fd = -1;
+    for (auto* header = CMSG_FIRSTHDR(&msg); header != nullptr;
+         header = CMSG_NXTHDR(&msg, header)) {
+        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
+            header->cmsg_len == CMSG_LEN(sizeof(ucred))) {
+            ucred credentials{};
+            std::memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            peer = credentials.pid;
+        } else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+                   header->cmsg_len == CMSG_LEN(sizeof(int))) {
+            std::memcpy(&received_fd, CMSG_DATA(header), sizeof(received_fd));
+        }
+    }
+    auto tag = static_cast<SyncMsg>(buf[0]);
+    if (received_fd >= 0 && (descriptor == nullptr || tag != SyncMsg::OutputReady)) {
+        ::close(received_fd);
+        throw std::runtime_error{"sandbox: unexpected output descriptor"};
+    }
+    if (tag == SyncMsg::Error) {
         throw std::runtime_error{std::format("SyncEnd::recv: peer reported error: {}",
                                              std::strerror(decode_payload(buf)))};
     }
-    return msg;
+    if (descriptor != nullptr) {
+        *descriptor = received_fd;
+    }
+    if (sender != nullptr) {
+        *sender = peer;
+    }
+    if (payload != nullptr) {
+        *payload = decode_payload(buf);
+    }
+    return tag;
 }
 
 // ── SyncChannel ────────────────────────────────────────────────────────────

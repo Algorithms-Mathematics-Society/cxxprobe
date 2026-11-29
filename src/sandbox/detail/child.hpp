@@ -1,11 +1,17 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "pipe_sync.hpp"
 
 namespace cxxprobe::sandbox::detail {
+
+struct Mount {
+    std::filesystem::path path;
+    bool directory;
+};
 
 // File-descriptor bundle passed into the child process.
 // All fds are inherited across clone(); the child closes the ones it doesn't own.
@@ -16,10 +22,6 @@ struct ChildFds {
 };
 
 // Arguments for the child-side entry point.
-// Exit status a child uses when it could not pin itself to the requested
-// CPUs; the parent turns it into an exception rather than a program result.
-inline constexpr int kAffinityFailedExit = 125;
-
 struct ChildArgs {
     std::vector<std::string> argv;
     ChildFds fds;
@@ -27,6 +29,11 @@ struct ChildArgs {
     std::string cgroup_procs_path;       // absolute path to leaf's cgroup.procs
     unsigned long cpu_limit_seconds{0};  // RLIMIT_CPU; 0 = no enforcement
     std::vector<int> cpu_affinity;       // sched_setaffinity before exec; empty = unchanged
+    std::filesystem::path root;
+    std::vector<Mount> inputs;
+    bool use_output{false};
+    bool mount_proc{true};
+    int parent_sync_fd{-1};
 };
 
 // Entry point executed inside the cloned process (user + mount namespace).
