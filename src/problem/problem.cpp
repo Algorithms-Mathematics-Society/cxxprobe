@@ -490,11 +490,13 @@ std::vector<SolutionEntry> infer_solution_entries(const std::filesystem::path& d
     if (cpp_files.empty()) {
         return {};
     }
-    return {SolutionEntry{
-        .file = cpp_files.front(),
-        .expected_verdict = cxxprobe::cases::Verdict::AC,
-        .primary = true,
-    }};
+    return {
+        SolutionEntry{
+            .file = cpp_files.front(),
+            .expected_verdict = cxxprobe::cases::Verdict::AC,
+            .primary = true,
+        },
+    };
 }
 
 SolutionsConfig parse_solutions_section(const YAML::Node& doc,

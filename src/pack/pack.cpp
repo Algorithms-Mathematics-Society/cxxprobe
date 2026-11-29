@@ -178,12 +178,16 @@ Json project_entry(const fs::path& dir, std::vector<PackedTree>& trees, PackResu
     PackedProject packed{.slug = project.slug, .name = project.name};
     for (const auto& part : project.parts) {
         const auto config = cxxprobe::problem::load_from_dir(project.project_dir / part.dir);
-        parts.push_back(
-            Json{{"label", part.label},
-                 {"slug", config.slug},
-                 {"dir", part.dir},
-                 {"preview", problem_entry(config, cxxprobe::problem::detail::attachment_subset(
-                                                       files, part.dir))}});
+        parts.push_back(Json{
+            {"label", part.label},
+            {"slug", config.slug},
+            {"dir", part.dir},
+            {
+                "preview",
+                problem_entry(config,
+                              cxxprobe::problem::detail::attachment_subset(files, part.dir)),
+            },
+        });
         packed.parts.push_back(PackedProblem{.slug = config.slug, .name = config.name});
     }
     result.projects.push_back(std::move(packed));
@@ -229,7 +233,10 @@ PackResult pack_contest(const fs::path& contest_dir, const fs::path& output_path
         problems_json.push_back(problem_entry(config, files));
         result.problems.push_back(PackedProblem{.slug = config.slug, .name = config.name});
         trees.push_back(PackedTree{
-            .prefix = config.slug, .root = config.problem_dir, .files = std::move(files)});
+            .prefix = config.slug,
+            .root = config.problem_dir,
+            .files = std::move(files),
+        });
     }
     Json projects_json = Json::array();
     for (const auto& dir : selection.projects) {

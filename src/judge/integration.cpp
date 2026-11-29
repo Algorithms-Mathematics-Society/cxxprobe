@@ -145,12 +145,14 @@ void run_suite(const fs::path& binary, const cxxprobe::project::ProjectConfig& p
         if (ran && !c.failed) {
             ++report.passed;
         }
-        report.cases.push_back(IntegrationCase{.suite = c.suite,
-                                               .name = c.name,
-                                               .failed = c.failed,
-                                               .time_seconds = c.time_seconds,
-                                               .failure_messages = std::move(c.failure_messages),
-                                               .parts = attributed_parts(c.suite, c.name, labels)});
+        report.cases.push_back(IntegrationCase{
+            .suite = c.suite,
+            .name = c.name,
+            .failed = c.failed,
+            .time_seconds = c.time_seconds,
+            .failure_messages = std::move(c.failure_messages),
+            .parts = attributed_parts(c.suite, c.name, labels),
+        });
     }
     report.total = parsed.tests;
     const bool passed = run.exit_code == 0 && !run.wall_timed_out && completed &&
@@ -181,9 +183,11 @@ std::vector<PartSource> reference_sources(const cxxprobe::project::ProjectConfig
     for (const auto& part : project.parts) {
         const auto config = cxxprobe::problem::load_from_dir(project.project_dir / part.dir);
         const auto& primary = cxxprobe::problem::primary_solution(config.solutions);
-        out.push_back(PartSource{.label = part.label,
-                                 .source = config.problem_dir / config.solutions.dir / primary.file,
-                                 .origin = "reference"});
+        out.push_back(PartSource{
+            .label = part.label,
+            .source = config.problem_dir / config.solutions.dir / primary.file,
+            .origin = "reference",
+        });
     }
     return out;
 }
@@ -205,7 +209,8 @@ IntegrationReport run_integration(const cxxprobe::project::ProjectConfig& projec
                 .label = declared.label,
                 .slug = cxxprobe::problem::load_from_dir(project.project_dir / declared.dir).slug,
                 .source = chosen->source ? chosen->source->string() : "",
-                .origin = chosen->origin});
+                .origin = chosen->origin,
+            });
         }
         return report;
     }

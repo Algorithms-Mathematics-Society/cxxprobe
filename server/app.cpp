@@ -40,7 +40,7 @@ namespace cxxprobe::server {
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace beast_http = boost::beast::http;
-using tcp = asio::ip::tcp;
+using asio::ip::tcp;
 
 namespace {
 
@@ -207,9 +207,11 @@ int run_server(const ServerConfig& config) {
     router.add_route(beast_http::verb::get, "/", [](router::Request&, router::Response& res) {
         api::Json j;
         j["service"] = "cxxprobe serve";
-        j["endpoints"] = {"GET /health",          "GET /metrics",      "GET /problems",
-                          "GET /problems/{slug}", "POST /submissions", "GET /submissions/{id}",
-                          "GET /submissions",     "GET /events"};
+        j["endpoints"] = {
+            "GET /health",          "GET /metrics",      "GET /problems",
+            "GET /problems/{slug}", "POST /submissions", "GET /submissions/{id}",
+            "GET /submissions",     "GET /events",
+        };
         j["docs"] =
             "https://algorithms-mathematics-society.github.io/cxxprobe/guides/"
             "http-judging-service";
@@ -256,10 +258,9 @@ int run_server(const ServerConfig& config) {
     }
 
     tcp::acceptor ui_acceptor(signal_ioc);
-    if (config.ui_enabled) {
-        if (!bind_acceptor(ui_acceptor, config.bind_address, config.ui_port, "UI")) {
-            return 1;
-        }
+    if (config.ui_enabled &&
+        (!bind_acceptor(ui_acceptor, config.bind_address, config.ui_port, "UI"))) {
+        return 1;
     }
 
     std::atomic<bool> shutting_down{false};
@@ -290,7 +291,7 @@ int run_server(const ServerConfig& config) {
                 if (!accept_with_poll(ui_acceptor, socket, shutting_down)) {
                     break;
                 }
-                asio::post(ui_pool, [socket = std::move(socket), &ui_handler]() mutable {
+                asio::post(ui_pool, [socket = std::move(socket), &ui_handler] mutable {
                     handle_ui_connection(std::move(socket), ui_handler);
                 });
             }
@@ -303,7 +304,7 @@ int run_server(const ServerConfig& config) {
             break;
         }
         asio::post(pool, [socket = std::move(socket), &router, &chain, &events_handler,
-                          &shutting_down]() mutable {
+                          &shutting_down] mutable {
             handle_connection(std::move(socket), router, chain, events_handler, shutting_down);
         });
     }

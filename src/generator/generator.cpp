@@ -102,7 +102,10 @@ void validate_generated_case(const cxxprobe::problem::ProblemConfig& config,
                              GeneratedCase& out) {
     std::vector<cxxprobe::cases::TestCase> one = {
         cxxprobe::cases::TestCase{
-            .label = out.label, .input_data = data, .answer_data = std::nullopt},
+            .label = out.label,
+            .input_data = data,
+            .answer_data = std::nullopt,
+        },
     };
     cxxprobe::validator::Report vr =
         cxxprobe::validator::run(config, defaults, one, validator_binary);

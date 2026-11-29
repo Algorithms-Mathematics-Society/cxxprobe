@@ -233,12 +233,14 @@ WaitResult wait_for_workload(ChildGuard& child, OwnedFd& pidfd, const detail::Cg
         if (sent == data.size()) {
             input.write_end.close();
         }
-        std::array<pollfd, 4> fds{{
-            {.fd = pidfd.raw, .events = POLLIN, .revents = 0},
-            {.fd = output.read_end.raw, .events = POLLIN, .revents = 0},
-            {.fd = errors.read_end.raw, .events = POLLIN, .revents = 0},
-            {.fd = input.write_end.raw, .events = POLLOUT, .revents = 0},
-        }};
+        std::array<pollfd, 4> fds{
+            {
+                {.fd = pidfd.raw, .events = POLLIN, .revents = 0},
+                {.fd = output.read_end.raw, .events = POLLIN, .revents = 0},
+                {.fd = errors.read_end.raw, .events = POLLIN, .revents = 0},
+                {.fd = input.write_end.raw, .events = POLLOUT, .revents = 0},
+            },
+        };
         const int ready = ::poll(fds.data(), fds.size(), 1);
         if (ready < 0 && errno != EINTR) {
             throw std::runtime_error{"sandbox: workload poll failed"};

@@ -60,15 +60,20 @@ void Worker::run(const std::stop_token& stop) {
             auto problem = catalog_->find(job->problem_slug);
             if (!problem) {
                 repo_->update_status(job->submission_id, SubmissionStatus::Error);
-                bus_->publish(SubmissionFinishedEvent{.submission_id = job->submission_id,
-                                                      .overall = cxxprobe::judge::Status::Error,
-                                                      .message = "unknown problem"});
+                bus_->publish(SubmissionFinishedEvent{
+                    .submission_id = job->submission_id,
+                    .overall = cxxprobe::judge::Status::Error,
+                    .message = "unknown problem",
+                });
             } else {
                 cxxprobe::judge::JudgeReport report =
                     judge_->judge(*problem, catalog_->defaults(), job->submission_source_path);
                 repo_->store_report(job->submission_id, report);
                 bus_->publish(SubmissionFinishedEvent{
-                    .submission_id = job->submission_id, .overall = report.overall, .message = ""});
+                    .submission_id = job->submission_id,
+                    .overall = report.overall,
+                    .message = "",
+                });
             }
         } catch (const std::exception& ex) {
             // A bad submission must never take this jthread down permanently
@@ -76,14 +81,18 @@ void Worker::run(const std::stop_token& stop) {
             // make judging impossible outright, but this catch is cheap
             // insurance against anything else escaping unexpectedly.
             repo_->update_status(job->submission_id, SubmissionStatus::Error);
-            bus_->publish(SubmissionFinishedEvent{.submission_id = job->submission_id,
-                                                  .overall = cxxprobe::judge::Status::Error,
-                                                  .message = ex.what()});
+            bus_->publish(SubmissionFinishedEvent{
+                .submission_id = job->submission_id,
+                .overall = cxxprobe::judge::Status::Error,
+                .message = ex.what(),
+            });
         } catch (...) {
             repo_->update_status(job->submission_id, SubmissionStatus::Error);
-            bus_->publish(SubmissionFinishedEvent{.submission_id = job->submission_id,
-                                                  .overall = cxxprobe::judge::Status::Error,
-                                                  .message = "unknown error"});
+            bus_->publish(SubmissionFinishedEvent{
+                .submission_id = job->submission_id,
+                .overall = cxxprobe::judge::Status::Error,
+                .message = "unknown error",
+            });
         }
 
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

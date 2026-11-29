@@ -266,11 +266,13 @@ double host_median(const BenchOptions& options, int cpu) {
 // calibration baseline around the measurement.
 void check_host(const BenchOptions& options, double before_ns, int cpu, BenchReport& report) {
     const double baseline = *options.host_baseline_ns;
-    report.host = HostCheck{.ran = true,
-                            .baseline_ns = baseline,
-                            .before_ns = before_ns,
-                            .after_ns = host_median(options, cpu),
-                            .drift = 0};
+    report.host = HostCheck{
+        .ran = true,
+        .baseline_ns = baseline,
+        .before_ns = before_ns,
+        .after_ns = host_median(options, cpu),
+        .drift = 0,
+    };
     report.host.drift = std::max(std::abs(report.host.before_ns - baseline),
                                  std::abs(report.host.after_ns - baseline)) /
                         baseline;
@@ -287,9 +289,11 @@ cxxprobe::judge::detail::LinkOptions bench_link_options() {
     // Frame pointers and symbols so a profile unwinds and names functions
     // without DWARF; -no-pie so sampled addresses are the binary's own. The
     // optimisation level is the problem's, unchanged.
-    return {.gtest = false,
-            .compile_flags = {"-g", "-fno-omit-frame-pointer"},
-            .link_flags = {"-no-pie"}};
+    return {
+        .gtest = false,
+        .compile_flags = {"-g", "-fno-omit-frame-pointer"},
+        .link_flags = {"-no-pie"},
+    };
 }
 
 void check_options(const BenchOptions& options) {
@@ -434,14 +438,19 @@ namespace {
 
 Json placement_json(const CpuPlacement& p) {
     return Json{
-        {"cpu", p.cpu}, {"siblings", p.siblings}, {"reserved_core_free", p.reserved_core_free}};
+        {"cpu", p.cpu},
+        {"siblings", p.siblings},
+        {"reserved_core_free", p.reserved_core_free},
+    };
 }
 
 Json batch_json(const Batch& b) {
-    Json j{{"median_ns", b.median_ns},
-           {"iqr_ns", b.iqr_ns},
-           {"relative_iqr", b.median_ns > 0 ? b.iqr_ns / b.median_ns : 0.0},
-           {"wall_ns", b.wall_ns}};
+    Json j{
+        {"median_ns", b.median_ns},
+        {"iqr_ns", b.iqr_ns},
+        {"relative_iqr", b.median_ns > 0 ? b.iqr_ns / b.median_ns : 0.0},
+        {"wall_ns", b.wall_ns},
+    };
     j["instructions"] = b.instructions.empty() ? Json(nullptr) : Json(b.instructions);
     return j;
 }
@@ -458,10 +467,12 @@ Json to_json(const BenchReport& report) {
         j["noise_reason"] = report.noise_reason;
     }
     if (report.host.ran) {
-        j["host"] = Json{{"baseline_ns", report.host.baseline_ns},
-                         {"before_ns", report.host.before_ns},
-                         {"after_ns", report.host.after_ns},
-                         {"drift", report.host.drift}};
+        j["host"] = Json{
+            {"baseline_ns", report.host.baseline_ns},
+            {"before_ns", report.host.before_ns},
+            {"after_ns", report.host.after_ns},
+            {"drift", report.host.drift},
+        };
     }
     j["input_sha256"] = report.input_sha256;
     j["binary_sha256"] = report.binary_sha256;
@@ -473,11 +484,10 @@ Json to_json(const BenchReport& report) {
     j["attempts"] = std::move(attempts);
     Json parts = Json::array();
     for (const auto& part : report.parts) {
-        Json p{{"label", part.label},
-               {"slug", part.slug},
-               {"origin", part.origin},
-               {"source", part.source},
-               {"compiled", part.compiled}};
+        Json p{
+            {"label", part.label},   {"slug", part.slug},         {"origin", part.origin},
+            {"source", part.source}, {"compiled", part.compiled},
+        };
         if (!part.diagnostics.empty()) {
             p["diagnostics"] = part.diagnostics;
         }
@@ -485,9 +495,11 @@ Json to_json(const BenchReport& report) {
     }
     j["parts"] = std::move(parts);
     if (report.link.ran && !report.link.ok) {
-        j["link"] = Json{{"ok", false},
-                         {"exit_code", report.link.exit_code},
-                         {"diagnostics", report.link.diagnostics}};
+        j["link"] = Json{
+            {"ok", false},
+            {"exit_code", report.link.exit_code},
+            {"diagnostics", report.link.diagnostics},
+        };
     }
     if (report.profile.ran || !report.profile.error.empty()) {
         Json profile;
@@ -503,10 +515,12 @@ Json to_json(const BenchReport& report) {
                 for (const auto& [symbol, samples] : owner.top_symbols) {
                     top.push_back(Json{{"symbol", symbol}, {"samples", samples}});
                 }
-                owners.push_back(Json{{"owner", owner.owner},
-                                      {"samples", owner.samples},
-                                      {"share", owner.share},
-                                      {"top_symbols", std::move(top)}});
+                owners.push_back(Json{
+                    {"owner", owner.owner},
+                    {"samples", owner.samples},
+                    {"share", owner.share},
+                    {"top_symbols", std::move(top)},
+                });
             }
             profile["owners"] = std::move(owners);
         }
