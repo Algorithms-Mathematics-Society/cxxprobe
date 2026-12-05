@@ -340,6 +340,121 @@ CpuPlacement place(int requested) {
     return placement;
 }
 
+namespace {
+
+/// Join labels as "1", "1 and 2", or "1, 2 and 3". A loop rather than nested
+/// conditionals, so it stays readable.
+std::string join_labels(const std::vector<std::string>& labels) {
+    std::string out;
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        if (i > 0) {
+            out += (i + 1 == labels.size()) ? " and " : ", ";
+        }
+        out += labels[i];
+    }
+    return out;
+}
+
+/// The verdict, and where in the output the two runs first parted company.
+///
+/// The position and the team's OWN token at it. The reference's value there
+/// is deliberately withheld: the benchmark input is hidden, and its expected
+/// output is the answer to it.
+std::string describe_divergence(std::string_view candidate, std::string_view reference) {
+    const auto at = cxxprobe::cases::first_divergence(candidate, reference);
+    std::string why = "output differs from the reference on the benchmark input";
+    if (at.candidate_ended) {
+        why += std::format(". Your build stopped after {} tokens; the reference keeps going",
+                           at.token - 1);
+    } else if (at.reference_ended) {
+        why += std::format(
+            ". Your build printed more than the reference, from token {} (line {} of your output)",
+            at.token, at.line);
+    } else {
+        why += std::format(
+            ". First difference at token {} (line {} of your output), where your build printed "
+            "\"{}\"",
+            at.token, at.line, at.got);
+    }
+    return why;
+}
+
+/// Which part is responsible, by running each one against the REFERENCE of
+/// every other on the same input. A part that diverges alone is independently
+/// wrong; one that does not is cleared. A team cannot work this out for
+/// itself, because it does not have the other parts' reference code.
+///
+/// Returns a clause to append, or nothing when nothing can be said.
+/// Attribution is a nicety and the rejection is the result, so a failure in
+/// here is swallowed: the caller's verdict and position still stand.
+std::string attribute_divergence(const cxxprobe::project::ProjectConfig& project,
+                                 const cxxprobe::problem::ProjectDefaults& defaults,
+                                 const std::vector<cxxprobe::judge::PartSource>& sources,
+                                 const fs::path& entry, const std::string& input,
+                                 const cxxprobe::sandbox::Limits& limits,
+                                 std::string_view expected) {
+    if (project.parts.size() < 2 || project.parts.size() > 8) {
+        return {};
+    }
+    std::vector<std::string> diverging;
+    std::vector<std::string> clean;
+    try {
+        const auto refs = cxxprobe::judge::reference_sources(project);
+        for (const auto& part : project.parts) {
+            const auto mine = std::ranges::find_if(
+                sources, [&](const auto& ps) { return ps.label == part.label; });
+            if (mine == sources.end() || !mine->source.has_value()) {
+                continue;  // nothing of theirs to blame for this one
+            }
+            std::vector<cxxprobe::judge::PartSource> mixed = refs;
+            const auto slot =
+                std::ranges::find_if(mixed, [&](const auto& ps) { return ps.label == part.label; });
+            if (slot == mixed.end()) {
+                continue;
+            }
+            *slot = *mine;
+            cxxprobe::judge::detail::TempFiles probe_temps;
+            const auto probe = cxxprobe::judge::detail::link_project(
+                project, defaults, mixed, entry, bench_link_options(), probe_temps);
+            if (probe.binary.empty()) {
+                continue;  // it linked in the full build; do not guess
+            }
+            const auto ran = run_once(probe.binary, input, limits);
+            const bool matches =
+                ran.failure.empty() && cxxprobe::cases::token_equal(ran.run.stdout_data, expected);
+            if (matches) {
+                clean.push_back(part.label);
+            } else {
+                diverging.push_back(part.label);
+            }
+        }
+    } catch (const std::exception&) {
+        return {};
+    }
+
+    if (!diverging.empty()) {
+        std::string out = std::format(
+            ". Running each part against the reference of the others, part{} {} diverge{} on this "
+            "input",
+            diverging.size() > 1 ? "s" : "", join_labels(diverging),
+            diverging.size() > 1 ? "" : "s");
+        if (!clean.empty()) {
+            out += std::format("; part{} {} match{} the reference", clean.size() > 1 ? "s" : "",
+                               join_labels(clean), clean.size() > 1 ? "" : "es");
+        }
+        return out;
+    }
+    if (!clean.empty()) {
+        return std::format(
+            ". Every part matches the reference on its own (part{} {}), so the divergence only "
+            "appears once they run together",
+            clean.size() > 1 ? "s" : "", join_labels(clean));
+    }
+    return {};
+}
+
+}  // namespace
+
 BenchReport run_benchmark(const cxxprobe::project::ProjectConfig& project,
                           const cxxprobe::problem::ProjectDefaults& defaults,
                           const std::vector<cxxprobe::judge::PartSource>& sources,
@@ -400,111 +515,10 @@ BenchReport run_benchmark(const cxxprobe::project::ProjectConfig& project,
         // This whole block runs ONLY after the comparison has already failed.
         // A measurement that verifies never reaches it, so nothing below can
         // affect a passing run or the timing it reports.
-        const auto at =
-            cxxprobe::cases::first_divergence(verified.run.stdout_data, expected.run.stdout_data);
-
-        // Where in the output. The position and the team's OWN token; the
-        // reference's value there is deliberately withheld, because the
-        // benchmark input is hidden and its output is the answer to it.
-        std::string position;
-        if (at.candidate_ended) {
-            position = std::format(
-                ". Your build stopped after {} tokens; the reference keeps going", at.token - 1);
-        } else if (at.reference_ended) {
-            position = std::format(
-                ". Your build printed more than the reference, from token {} "
-                "(line {} of your output)",
-                at.token, at.line);
-        } else {
-            position = std::format(
-                ". First difference at token {} (line {} of your output), where "
-                "your build printed \"{}\"",
-                at.token, at.line, at.got);
-        }
-
-        // Which part, and this goes FIRST: it is the question a team actually
-        // asks, and the one they cannot answer themselves because they do not
-        // have the other parts' reference code. Each part is linked against
-        // the REFERENCE of every other and run on the same input, so a part
-        // that diverges alone is independently wrong and one that does not is
-        // cleared.
-        //
-        // Attribution is a nicety; the rejection is the result. If anything
-        // here throws -- a part that will not link on its own, a reference
-        // that cannot be loaded -- the team still gets their verdict and the
-        // position, just without a part named.
-        std::string attribution;
-        try {
-            const auto refs = cxxprobe::judge::reference_sources(project);
-            if (project.parts.size() > 1 && project.parts.size() <= 8) {
-                std::vector<std::string> diverging;
-                std::vector<std::string> clean;
-                for (const auto& part : project.parts) {
-                    const auto mine = std::ranges::find_if(
-                        sources, [&](const auto& ps) { return ps.label == part.label; });
-                    if (mine == sources.end() || !mine->source.has_value()) {
-                        continue;  // nothing of theirs to blame for this one
-                    }
-                    std::vector<cxxprobe::judge::PartSource> mixed = refs;
-                    const auto slot = std::ranges::find_if(
-                        mixed, [&](const auto& ps) { return ps.label == part.label; });
-                    if (slot == mixed.end()) {
-                        continue;
-                    }
-                    *slot = *mine;
-                    cxxprobe::judge::detail::TempFiles probe_temps;
-                    const auto probe = cxxprobe::judge::detail::link_project(
-                        project, defaults, mixed, entry, bench_link_options(), probe_temps);
-                    if (probe.binary.empty()) {
-                        continue;  // it linked in the full build; do not guess
-                    }
-                    const auto ran = run_once(probe.binary, input, limits);
-                    if (!ran.failure.empty()) {
-                        diverging.push_back(part.label);
-                    } else if (cxxprobe::cases::token_equal(ran.run.stdout_data,
-                                                            expected.run.stdout_data)) {
-                        clean.push_back(part.label);
-                    } else {
-                        diverging.push_back(part.label);
-                    }
-                }
-                const auto join = [](const std::vector<std::string>& v) {
-                    std::string out;
-                    for (std::size_t i = 0; i < v.size(); ++i) {
-                        out += (i == 0 ? "" : i + 1 == v.size() ? " and " : ", ");
-                        out += v[i];
-                    }
-                    return out;
-                };
-                if (!diverging.empty()) {
-                    attribution = std::format(
-                        ". Running each part against the reference of the others, part{} {} "
-                        "diverge{} on this input",
-                        diverging.size() > 1 ? "s" : "", join(diverging),
-                        diverging.size() > 1 ? "" : "s");
-                    if (!clean.empty()) {
-                        attribution += std::format("; part{} {} match{} the reference",
-                                                   clean.size() > 1 ? "s" : "", join(clean),
-                                                   clean.size() > 1 ? "" : "es");
-                    }
-                } else if (!clean.empty()) {
-                    attribution = std::format(
-                        ". Every part matches the reference on its own (part{} {}), so the "
-                        "divergence only appears once they run together",
-                        clean.size() > 1 ? "s" : "", join(clean));
-                }
-            }
-        } catch (const std::exception&) {
-            // Deliberately silent: the verdict and the position still stand,
-            // and a diagnostic about the diagnostic helps nobody.
-        }
-
-        // Attribution before position: the client truncates this string, and
-        // what must survive the cut is which part to look at.
-        std::string why = "output differs from the reference on the benchmark input";
-        why += attribution;
-        why += position;
-        report.verify_reason = why;
+        report.verify_reason =
+            describe_divergence(verified.run.stdout_data, expected.run.stdout_data) +
+            attribute_divergence(project, defaults, sources, entry, input, limits,
+                                 expected.run.stdout_data);
         return report;
     }
 
