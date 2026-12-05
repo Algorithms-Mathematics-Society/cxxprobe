@@ -393,7 +393,118 @@ BenchReport run_benchmark(const cxxprobe::project::ProjectConfig& project,
         return report;
     }
     if (!cxxprobe::cases::token_equal(verified.run.stdout_data, expected.run.stdout_data)) {
-        report.verify_reason = "output differs from the reference on the benchmark input";
+        // "output differs" on its own tells a team that something of theirs is
+        // wrong and nothing else: not where in the output, and not whose part.
+        // Both are answerable here and neither needs the hidden input shown.
+        //
+        // This whole block runs ONLY after the comparison has already failed.
+        // A measurement that verifies never reaches it, so nothing below can
+        // affect a passing run or the timing it reports.
+        const auto at =
+            cxxprobe::cases::first_divergence(verified.run.stdout_data, expected.run.stdout_data);
+
+        // Where in the output. The position and the team's OWN token; the
+        // reference's value there is deliberately withheld, because the
+        // benchmark input is hidden and its output is the answer to it.
+        std::string position;
+        if (at.candidate_ended) {
+            position = std::format(
+                ". Your build stopped after {} tokens; the reference keeps going", at.token - 1);
+        } else if (at.reference_ended) {
+            position = std::format(
+                ". Your build printed more than the reference, from token {} "
+                "(line {} of your output)",
+                at.token, at.line);
+        } else {
+            position = std::format(
+                ". First difference at token {} (line {} of your output), where "
+                "your build printed \"{}\"",
+                at.token, at.line, at.got);
+        }
+
+        // Which part, and this goes FIRST: it is the question a team actually
+        // asks, and the one they cannot answer themselves because they do not
+        // have the other parts' reference code. Each part is linked against
+        // the REFERENCE of every other and run on the same input, so a part
+        // that diverges alone is independently wrong and one that does not is
+        // cleared.
+        //
+        // Attribution is a nicety; the rejection is the result. If anything
+        // here throws -- a part that will not link on its own, a reference
+        // that cannot be loaded -- the team still gets their verdict and the
+        // position, just without a part named.
+        std::string attribution;
+        try {
+            const auto refs = cxxprobe::judge::reference_sources(project);
+            if (project.parts.size() > 1 && project.parts.size() <= 8) {
+                std::vector<std::string> diverging;
+                std::vector<std::string> clean;
+                for (const auto& part : project.parts) {
+                    const auto mine = std::ranges::find_if(
+                        sources, [&](const auto& ps) { return ps.label == part.label; });
+                    if (mine == sources.end() || !mine->source.has_value()) {
+                        continue;  // nothing of theirs to blame for this one
+                    }
+                    std::vector<cxxprobe::judge::PartSource> mixed = refs;
+                    const auto slot = std::ranges::find_if(
+                        mixed, [&](const auto& ps) { return ps.label == part.label; });
+                    if (slot == mixed.end()) {
+                        continue;
+                    }
+                    *slot = *mine;
+                    cxxprobe::judge::detail::TempFiles probe_temps;
+                    const auto probe = cxxprobe::judge::detail::link_project(
+                        project, defaults, mixed, entry, bench_link_options(), probe_temps);
+                    if (probe.binary.empty()) {
+                        continue;  // it linked in the full build; do not guess
+                    }
+                    const auto ran = run_once(probe.binary, input, limits);
+                    if (!ran.failure.empty()) {
+                        diverging.push_back(part.label);
+                    } else if (cxxprobe::cases::token_equal(ran.run.stdout_data,
+                                                            expected.run.stdout_data)) {
+                        clean.push_back(part.label);
+                    } else {
+                        diverging.push_back(part.label);
+                    }
+                }
+                const auto join = [](const std::vector<std::string>& v) {
+                    std::string out;
+                    for (std::size_t i = 0; i < v.size(); ++i) {
+                        out += (i == 0 ? "" : i + 1 == v.size() ? " and " : ", ");
+                        out += v[i];
+                    }
+                    return out;
+                };
+                if (!diverging.empty()) {
+                    attribution = std::format(
+                        ". Running each part against the reference of the others, part{} {} "
+                        "diverge{} on this input",
+                        diverging.size() > 1 ? "s" : "", join(diverging),
+                        diverging.size() > 1 ? "" : "s");
+                    if (!clean.empty()) {
+                        attribution += std::format("; part{} {} match{} the reference",
+                                                   clean.size() > 1 ? "s" : "", join(clean),
+                                                   clean.size() > 1 ? "" : "es");
+                    }
+                } else if (!clean.empty()) {
+                    attribution = std::format(
+                        ". Every part matches the reference on its own (part{} {}), so the "
+                        "divergence only appears once they run together",
+                        clean.size() > 1 ? "s" : "", join(clean));
+                }
+            }
+        } catch (const std::exception&) {
+            // Deliberately silent: the verdict and the position still stand,
+            // and a diagnostic about the diagnostic helps nobody.
+        }
+
+        // Attribution before position: the client truncates this string, and
+        // what must survive the cut is which part to look at.
+        std::string why = "output differs from the reference on the benchmark input";
+        why += attribution;
+        why += position;
+        report.verify_reason = why;
         return report;
     }
 

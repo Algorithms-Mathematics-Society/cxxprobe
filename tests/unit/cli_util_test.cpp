@@ -69,6 +69,72 @@ TEST(TokenEqual, DifferentCount) {
     EXPECT_FALSE(token_equal("1 2", "1 2 3"));
 }
 
+// ─── first_divergence tests ───────────────────────────────────────────────────
+//
+// What a contestant is told when the benchmark rejects their output. "It
+// differs" on its own gives them nowhere to start.
+
+TEST(FirstDivergence, NamesTheTokenAndItsLine) {
+    const auto d = cxxprobe::cases::first_divergence("1 2\n3 4\n5 6", "1 2\n3 9\n5 6");
+    EXPECT_EQ(d.token, 4u);
+    EXPECT_EQ(d.line, 2u);
+    EXPECT_EQ(d.got, "4");
+    EXPECT_FALSE(d.candidate_ended);
+    EXPECT_FALSE(d.reference_ended);
+}
+
+TEST(FirstDivergence, CountsLinesNotTokensForTheLineNumber) {
+    const auto d = cxxprobe::cases::first_divergence("a\nb\nc\nd\nWRONG", "a\nb\nc\nd\ne");
+    EXPECT_EQ(d.token, 5u);
+    EXPECT_EQ(d.line, 5u);
+    EXPECT_EQ(d.got, "WRONG");
+}
+
+TEST(FirstDivergence, SpacingDoesNotCountAsADifference) {
+    // Tokenized exactly as token_equal compares, so reflowed whitespace is
+    // not reported as a divergence that token_equal would have forgiven.
+    EXPECT_TRUE(token_equal("1  2\n3", "1 2 3"));
+    const auto d = cxxprobe::cases::first_divergence("1  2\n3  9", "1 2 3 4");
+    EXPECT_EQ(d.token, 4u);
+    EXPECT_EQ(d.got, "9");
+}
+
+TEST(FirstDivergence, ReportsStoppingShort) {
+    const auto d = cxxprobe::cases::first_divergence("1 2", "1 2 3");
+    EXPECT_TRUE(d.candidate_ended);
+    EXPECT_FALSE(d.reference_ended);
+    EXPECT_EQ(d.token, 3u);
+    EXPECT_TRUE(d.got.empty());
+}
+
+TEST(FirstDivergence, ReportsRunningLong) {
+    const auto d = cxxprobe::cases::first_divergence("1 2 3", "1 2");
+    EXPECT_FALSE(d.candidate_ended);
+    EXPECT_TRUE(d.reference_ended);
+    EXPECT_EQ(d.token, 3u);
+    EXPECT_EQ(d.got, "3");
+}
+
+TEST(FirstDivergence, DivergesAtTheVeryFirstToken) {
+    const auto d = cxxprobe::cases::first_divergence("9 2 3", "1 2 3");
+    EXPECT_EQ(d.token, 1u);
+    EXPECT_EQ(d.line, 1u);
+    EXPECT_EQ(d.got, "9");
+}
+
+TEST(FirstDivergence, AnEmptyOutputStoppedImmediately) {
+    const auto d = cxxprobe::cases::first_divergence("", "1 2 3");
+    EXPECT_TRUE(d.candidate_ended);
+    EXPECT_EQ(d.token, 1u);
+    EXPECT_EQ(d.line, 1u);
+}
+
+TEST(FirstDivergence, ALongTokenIsTruncatedBeforeItIsShown) {
+    const std::string huge(500, 'x');
+    const auto d = cxxprobe::cases::first_divergence(huge, "y");
+    EXPECT_EQ(d.got.size(), 64u);
+}
+
 TEST(TokenEqual, BothEmpty) {
     EXPECT_TRUE(token_equal("", ""));
     EXPECT_TRUE(token_equal("   ", "\n\t"));
