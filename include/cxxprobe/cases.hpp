@@ -46,6 +46,22 @@ std::vector<TestCase> load_cases(const std::filesystem::path& path);
 // Default checker: whitespace-tokenized string equality.
 bool token_equal(std::string_view a, std::string_view b);
 
+// Where two outputs first disagree, tokenized exactly as token_equal compares
+// them. Reporting only that output "differs" leaves a contestant with nowhere
+// to start, and the position costs nothing to compute and reveals nothing of
+// the expected answer beyond what they already printed themselves.
+struct Divergence {
+    std::size_t token{0};         // 1-based index of the first differing token
+    std::size_t line{0};          // 1-based line holding it, in `candidate`
+    std::string got;              // candidate's own token there; empty if it ended
+    bool candidate_ended{false};  // candidate ran out of tokens first
+    bool reference_ended{false};  // candidate kept printing past the reference
+};
+
+// Equal inputs give token == count + 1 with both `ended` flags set; callers
+// are expected to have established inequality with token_equal first.
+Divergence first_divergence(std::string_view candidate, std::string_view reference);
+
 // Generous defaults for running a checker binary — setter-authored tooling,
 // not a submission, so this is deliberately decoupled from the problem's
 // contestant-facing limits (a checker shouldn't false-positive TLE against

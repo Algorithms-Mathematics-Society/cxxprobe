@@ -208,6 +208,50 @@ bool token_equal(std::string_view a, std::string_view b) {
     return tokenize(a) == tokenize(b);
 }
 
+namespace {
+std::vector<std::pair<std::string_view, std::size_t>> tokens_with_offsets(std::string_view s) {
+    std::vector<std::pair<std::string_view, std::size_t>> out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) != 0) {
+            ++i;
+        }
+        if (i >= s.size()) {
+            break;
+        }
+        const std::size_t start = i;
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0) {
+            ++i;
+        }
+        out.emplace_back(s.substr(start, i - start), start);
+    }
+    return out;
+}
+
+}  // namespace
+
+Divergence first_divergence(std::string_view candidate, std::string_view reference) {
+    const auto mine = tokens_with_offsets(candidate);
+    const auto theirs = tokens_with_offsets(reference);
+    Divergence d;
+    std::size_t k = 0;
+    while (k < mine.size() && k < theirs.size() && mine[k].first == theirs[k].first) {
+        ++k;
+    }
+    d.token = k + 1;
+    d.candidate_ended = k >= mine.size();
+    d.reference_ended = k >= theirs.size();
+    const std::size_t offset = d.candidate_ended ? candidate.size() : mine[k].second;
+    d.line =
+        static_cast<std::size_t>(std::count(
+            candidate.begin(), candidate.begin() + static_cast<std::ptrdiff_t>(offset), '\n')) +
+        1;
+    if (!d.candidate_ended) {
+        d.got = std::string{mine[k].first.substr(0, 64)};
+    }
+    return d;
+}
+
 std::vector<TestCase> load_cases_dir(const fs::path& dir) {
     if (!fs::is_directory(dir)) {
         throw std::runtime_error{std::format("not a directory: {}", dir.string())};
